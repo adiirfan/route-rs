@@ -34,6 +34,7 @@ async fn main() -> Result<()> {
 
     let config = AppConfig::from_env_and_args();
     let db = Arc::new(Db::open(&config.data_dir.join("route.db"))?);
+    let default_key = db.ensure_default_gateway_key()?;
     let logs = Arc::new(LogHub::new(Arc::clone(&db), &config.data_dir, config.log_payloads));
     let proxies = Arc::new(ProxyPool::new(config.default_proxy_url.clone()));
     let oauth = Arc::new(OAuthManager::new(Arc::clone(&db), Arc::clone(&proxies)));
@@ -49,6 +50,14 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&bind_addr).await?;
     let actual_addr: SocketAddr = listener.local_addr()?;
 
+    let auth_status = if config.gateway_api_key.is_some() {
+        "PROTECTED (CLI --api-key + SQLite keys)".to_string()
+    } else if db.get_require_api_key() {
+        format!("PROTECTED ({})", default_key.key_value)
+    } else {
+        "OPEN (API key check disabled in Web UI)".to_string()
+    };
+
     println!(
         "\n====================================================\n\
          route-rs v{} — Dark Holo AI Gateway\n\
@@ -57,6 +66,7 @@ async fn main() -> Result<()> {
          OpenAI    : http://{}/v1/chat/completions\n\
          Claude    : http://{}/v1/messages\n\
          Responses : http://{}/v1/responses\n\
+         Auth /v1  : {}\n\
          Data Dir  : {}\n\
          ====================================================\n",
         env!("CARGO_PKG_VERSION"),
@@ -64,6 +74,7 @@ async fn main() -> Result<()> {
         actual_addr,
         actual_addr,
         actual_addr,
+        auth_status,
         config.data_dir.display()
     );
 

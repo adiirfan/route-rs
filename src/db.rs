@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -102,6 +103,17 @@ pub struct FallbackRoute {
     pub alias: String,       // e.g. "smart", "fast", "claude-sonnet-4-6"
     pub targets: Vec<String>, // ordered list of "provider/model", e.g. ["claude/claude-sonnet-4-6", "antigravity/claude-sonnet-4-6", "local-llm/qwen2.5-coder"]
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GatewayKey {
+    pub id: String,
+    pub name: String,
+    pub key_value: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub request_count: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,6 +258,16 @@ impl Db {
             CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gateway_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                key_value TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER,
+                request_count INTEGER NOT NULL DEFAULT 0
             );
             "#,
         )?;
@@ -693,6 +715,162 @@ impl Db {
     pub fn set_opencode_free_enabled(&self, enabled: bool) -> Result<()> {
         self.set_setting("opencode_free_enabled", if enabled { "true" } else { "false" })
     }
+
+    pub fn get_require_api_key(&self) -> bool {
+        self.get_setting("require_api_key")
+            .ok()
+            .flatten()
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true)
+    }
+
+    pub fn set_require_api_key(&self, enabled: bool) -> Result<()> {
+        self.set_setting("require_api_key", if enabled { "true" } else { "false" })
+    }
+
+    pub fn generate_gateway_key_value() -> String {
+        let mut buf = [0u8; 20];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let mut hex = String::with_capacity(6 + buf.len() * 2);
+        hex.push_str("rr-sk-");
+        for b in buf {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    pub fn list_gateway_keys(&self) -> Result<Vec<GatewayKey>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, key_value, enabled, created_at, last_used_at, request_count
+             FROM gateway_keys
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_gateway_key)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn ensure_default_gateway_key(&self) -> Result<GatewayKey> {
+        let existing = self.list_gateway_keys()?;
+        if let Some(first_active) = existing.iter().find(|k| k.enabled) {
+            return Ok(first_active.clone());
+        }
+        if let Some(first) = existing.into_iter().next() {
+            return Ok(first);
+        }
+        self.create_gateway_key("Default Key", None)
+    }
+
+    pub fn create_gateway_key(
+        &self,
+        name: &str,
+        custom_key: Option<&str>,
+    ) -> Result<GatewayKey> {
+        let now = Utc::now().timestamp();
+        let clean_name = name.trim();
+        let final_name = if clean_name.is_empty() {
+            "Gateway Key".to_string()
+        } else {
+            clean_name.to_string()
+        };
+        let key_value = custom_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(Self::generate_gateway_key_value);
+        let key = GatewayKey {
+            id: Uuid::new_v4().to_string(),
+            name: final_name,
+            key_value,
+            enabled: true,
+            created_at: now,
+            last_used_at: None,
+            request_count: 0,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO gateway_keys (id, name, key_value, enabled, created_at, last_used_at, request_count)
+             VALUES (?1, ?2, ?3, 1, ?4, NULL, 0)",
+            params![key.id, key.name, key.key_value, key.created_at],
+        )?;
+        Ok(key)
+    }
+
+    pub fn set_gateway_key_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE gateway_keys SET enabled = ?1 WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_gateway_key(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM gateway_keys WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Constant-time check against enabled gateway keys; bumps `last_used_at` and `request_count`.
+    pub fn verify_gateway_key(&self, candidate: &str) -> Result<Option<GatewayKey>> {
+        if candidate.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, key_value, enabled, created_at, last_used_at, request_count
+             FROM gateway_keys
+             WHERE enabled = 1",
+        )?;
+        let rows = stmt.query_map([], row_to_gateway_key)?;
+        let mut matched: Option<GatewayKey> = None;
+        for r in rows {
+            let k = r?;
+            if constant_time_eq(k.key_value.as_bytes(), candidate.as_bytes()) {
+                matched = Some(k);
+            }
+        }
+        drop(stmt);
+        if let Some(mut k) = matched {
+            let now = Utc::now().timestamp();
+            let _ = conn.execute(
+                "UPDATE gateway_keys SET last_used_at = ?1, request_count = request_count + 1 WHERE id = ?2",
+                params![now, k.id],
+            );
+            k.last_used_at = Some(now);
+            k.request_count += 1;
+            return Ok(Some(k));
+        }
+        Ok(None)
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn row_to_gateway_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayKey> {
+    Ok(GatewayKey {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        key_value: row.get(2)?,
+        enabled: row.get::<_, i32>(3)? != 0,
+        created_at: row.get(4)?,
+        last_used_at: row.get(5)?,
+        request_count: row.get(6)?,
+    })
 }
 
 fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -781,6 +959,43 @@ mod tests {
         let st = db.stats().unwrap();
         assert_eq!(st.total_requests, 1);
         assert_eq!(st.total_input_tokens, 150);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_gateway_keys_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("route_rs_keys_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("state.db")).unwrap();
+
+        assert!(db.get_require_api_key());
+        let def = db.ensure_default_gateway_key().unwrap();
+        assert!(def.key_value.starts_with("rr-sk-"));
+        assert_eq!(def.name, "Default Key");
+
+        // Second call returns the same existing key.
+        let def2 = db.ensure_default_gateway_key().unwrap();
+        assert_eq!(def.id, def2.id);
+
+        // Verification succeeds and increments request_count.
+        let ok = db.verify_gateway_key(&def.key_value).unwrap().unwrap();
+        assert_eq!(ok.request_count, 1);
+        assert!(ok.last_used_at.is_some());
+
+        // Wrong key fails.
+        assert!(db.verify_gateway_key("rr-sk-wrong").unwrap().is_none());
+
+        // Disabling rejects verification.
+        assert!(db.set_gateway_key_enabled(&def.id, false).unwrap());
+        assert!(db.verify_gateway_key(&def.key_value).unwrap().is_none());
+
+        // Custom key works and can be deleted.
+        let custom = db
+            .create_gateway_key("Phone", Some("rr-sk-custom-secret"))
+            .unwrap();
+        assert!(db.verify_gateway_key("rr-sk-custom-secret").unwrap().is_some());
+        assert!(db.delete_gateway_key(&custom.id).unwrap());
+        assert!(db.verify_gateway_key("rr-sk-custom-secret").unwrap().is_none());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

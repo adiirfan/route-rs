@@ -23,7 +23,7 @@ use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
 use crate::config::AppConfig;
-use crate::db::{Account, Db, LocalLlmConfig, RequestLog};
+use crate::db::{Account, Db, LocalLlmConfig, RequestLog, constant_time_eq};
 use crate::logging::LogHub;
 use crate::models::{ProviderId, static_models_for};
 use crate::oauth::OAuthManager;
@@ -66,6 +66,8 @@ pub fn build_router(state: AppState) -> Router {
         // Admin API for Dark Holo Web UI
         .route("/api/info", get(api_info))
         .route("/api/settings", get(api_get_settings).post(api_set_settings))
+        .route("/api/keys", get(api_list_keys).post(api_create_key))
+        .route("/api/keys/{id}", patch(api_patch_key).delete(api_delete_key))
         .route("/api/stats", get(api_stats))
         .route("/api/providers", get(api_providers))
         .route("/api/accounts", get(api_list_accounts).post(api_add_account))
@@ -103,21 +105,62 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
 // Auth guards
 // ============================================================================
 
-fn check_gateway_auth(cfg: &AppConfig, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(expected) = cfg.gateway_api_key.as_deref() else {
+fn check_gateway_auth(st: &AppState, headers: &HeaderMap, fmt: WireFormat) -> Result<(), Response> {
+    let cli_key = st.config.gateway_api_key.as_deref();
+    let require_auth = cli_key.is_some() || st.db.get_require_api_key();
+    if !require_auth {
         return Ok(());
-    };
+    }
+
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
-    let x_api = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-    if bearer == Some(expected) || x_api == Some(expected) {
-        return Ok(());
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                Some(trimmed[7..].trim())
+            } else {
+                None
+            }
+        });
+    let x_api = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let x_goog = headers
+        .get("x-goog-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    let candidates = [bearer, x_api, x_goog];
+    for tok in candidates.into_iter().flatten() {
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(expected) = cli_key
+            && constant_time_eq(expected.as_bytes(), tok.as_bytes())
+        {
+            return Ok(());
+        }
+        if st.db.verify_gateway_key(tok).ok().flatten().is_some() {
+            return Ok(());
+        }
     }
+
+    let msg = "Invalid or missing gateway API key. Provide 'Authorization: Bearer <key>' or 'x-api-key: <key>'.";
+    let body = match fmt {
+        WireFormat::ClaudeMessages => json!({
+            "type": "error",
+            "error": { "type": "authentication_error", "message": msg }
+        }),
+        _ => json!({
+            "error": { "message": msg, "type": "authentication_error", "code": "invalid_api_key" }
+        }),
+    };
     Err((
         StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": { "message": "Invalid or missing gateway API key", "type": "authentication_error" } })),
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(body),
     )
         .into_response())
 }
@@ -150,7 +193,7 @@ async fn handle_openai_chat(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+    if let Err(r) = check_gateway_auth(&st, &headers, WireFormat::OpenAiChat) {
         return r;
     }
     run_inference(st, "/v1/chat/completions", WireFormat::OpenAiChat, body).await
@@ -161,7 +204,7 @@ async fn handle_claude_messages(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+    if let Err(r) = check_gateway_auth(&st, &headers, WireFormat::ClaudeMessages) {
         return r;
     }
     run_inference(st, "/v1/messages", WireFormat::ClaudeMessages, body).await
@@ -172,14 +215,14 @@ async fn handle_openai_responses(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+    if let Err(r) = check_gateway_auth(&st, &headers, WireFormat::OpenAiResponses) {
         return r;
     }
     run_inference(st, "/v1/responses", WireFormat::OpenAiResponses, body).await
 }
 
 async fn handle_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+    if let Err(r) = check_gateway_auth(&st, &headers, WireFormat::OpenAiChat) {
         return r;
     }
     let now = Utc::now().timestamp();
@@ -590,12 +633,23 @@ async fn api_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin_auth(&st.config, &headers) {
         return r;
     }
+    let require_api_key = st.db.get_require_api_key();
+    let cli_api_key_set = st.config.gateway_api_key.is_some();
+    let active_api_key = st.config.gateway_api_key.clone().or_else(|| {
+        st.db
+            .list_gateway_keys()
+            .ok()
+            .and_then(|ks| ks.into_iter().find(|k| k.enabled).map(|k| k.key_value))
+    });
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "base_url": st.config.base_url(),
         "data_dir": st.config.data_dir,
         "default_proxy": st.config.default_proxy_url,
-        "gateway_auth_enabled": st.config.gateway_api_key.is_some(),
+        "gateway_auth_enabled": cli_api_key_set || require_api_key,
+        "require_api_key": require_api_key,
+        "cli_api_key_set": cli_api_key_set,
+        "active_api_key": active_api_key,
         "log_payloads": st.logs.log_payloads,
         "opencode_free_enabled": st.db.get_opencode_free_enabled(),
         "uptime_secs": (Utc::now().timestamp() - st.started_at).max(0),
@@ -610,6 +664,8 @@ async fn api_get_settings(State(st): State<AppState>, headers: HeaderMap) -> Res
     }
     Json(json!({
         "opencode_free_enabled": st.db.get_opencode_free_enabled(),
+        "require_api_key": st.db.get_require_api_key(),
+        "cli_api_key_set": st.config.gateway_api_key.is_some(),
     }))
     .into_response()
 }
@@ -617,6 +673,7 @@ async fn api_get_settings(State(st): State<AppState>, headers: HeaderMap) -> Res
 #[derive(Deserialize)]
 struct SettingsUpdateReq {
     opencode_free_enabled: Option<bool>,
+    require_api_key: Option<bool>,
 }
 
 async fn api_set_settings(
@@ -636,10 +693,112 @@ async fn api_set_settings(
         )
             .into_response();
     }
+    if let Some(req_key) = req.require_api_key
+        && let Err(e) = st.db.set_require_api_key(req_key)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
     Json(json!({
         "opencode_free_enabled": st.db.get_opencode_free_enabled(),
+        "require_api_key": st.db.get_require_api_key(),
+        "cli_api_key_set": st.config.gateway_api_key.is_some(),
     }))
     .into_response()
+}
+
+async fn api_list_keys(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.list_gateway_keys() {
+        Ok(keys) => Json(json!({
+            "require_api_key": st.db.get_require_api_key(),
+            "cli_api_key_set": st.config.gateway_api_key.is_some(),
+            "keys": keys,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateKeyReq {
+    name: Option<String>,
+    custom_key: Option<String>,
+}
+
+async fn api_create_key(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateKeyReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let name = req.name.as_deref().unwrap_or("Gateway Key");
+    match st.db.create_gateway_key(name, req.custom_key.as_deref()) {
+        Ok(k) => (StatusCode::CREATED, Json(k)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchKeyReq {
+    enabled: bool,
+}
+
+async fn api_patch_key(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PatchKeyReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.set_gateway_key_enabled(&id, req.enabled) {
+        Ok(true) => Json(json!({ "ok": true, "enabled": req.enabled })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Gateway key not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_delete_key(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.delete_gateway_key(&id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_stats(State(st): State<AppState>, headers: HeaderMap) -> Response {
