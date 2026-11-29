@@ -1,0 +1,1066 @@
+//! Axum HTTP server: OpenAI/Claude/Responses inference endpoints, admin API,
+//! OAuth callbacks, live SSE log stream, and embedded Dark Holo Web UI.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tower_http::cors::{Any, CorsLayer};
+use uuid::Uuid;
+
+use crate::config::AppConfig;
+use crate::db::{Account, Db, LocalLlmConfig, RequestLog};
+use crate::logging::LogHub;
+use crate::models::{ProviderId, static_models_for};
+use crate::oauth::OAuthManager;
+use crate::providers::local_llm::LocalLlmManager;
+use crate::providers::{dispatch_to_provider, probe_account};
+use crate::proxy::{ProxyPool, cooldown_secs_for_status, resolve_candidates};
+use crate::translator::{
+    ClientSseEncoder, CollectedResponse, WireFormat, format_client_json, parse_client_request,
+    parse_upstream_json, parse_upstream_sse,
+};
+
+const WEBUI_HTML: &str = include_str!("webui/index.html");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub db: Arc<Db>,
+    pub logs: Arc<LogHub>,
+    pub proxies: Arc<ProxyPool>,
+    pub oauth: Arc<OAuthManager>,
+    pub local_llm: Arc<LocalLlmManager>,
+    pub started_at: i64,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        // Embedded Dark Holo Web UI
+        .route("/", get(serve_webui))
+        .route("/health", get(health))
+        // Inference Server API (OpenAI Chat, Anthropic Messages, OpenAI Responses, Models)
+        .route("/v1/chat/completions", post(handle_openai_chat))
+        .route("/v1/messages", post(handle_claude_messages))
+        .route("/v1/responses", post(handle_openai_responses))
+        .route("/v1/models", get(handle_list_models))
+        // Admin API for Dark Holo Web UI
+        .route("/api/info", get(api_info))
+        .route("/api/stats", get(api_stats))
+        .route("/api/providers", get(api_providers))
+        .route("/api/accounts", get(api_list_accounts).post(api_add_account))
+        .route("/api/accounts/{id}", patch(api_patch_account).delete(api_delete_account))
+        .route("/api/accounts/{id}/test", post(api_test_account))
+        .route("/api/accounts/{id}/clear-cooldown", post(api_clear_cooldown))
+        .route("/api/oauth/start", post(api_oauth_start))
+        .route("/api/oauth/complete", post(api_oauth_complete))
+        .route("/api/oauth/callback/antigravity", get(api_oauth_cb_antigravity))
+        .route("/api/routes", get(api_list_routes).post(api_upsert_route))
+        .route("/api/routes/{alias}", delete(api_delete_route))
+        .route("/api/logs", get(api_list_logs).delete(api_clear_logs))
+        .route("/api/logs/stream", get(api_logs_stream))
+        .route("/api/logs/{id}", get(api_get_log))
+        .route("/api/local-llm", get(api_local_llm_status).post(api_local_llm_save))
+        .route("/api/local-llm/start", post(api_local_llm_start))
+        .route("/api/local-llm/stop", post(api_local_llm_stop))
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn serve_webui() -> Html<&'static str> {
+    Html(WEBUI_HTML)
+}
+
+async fn health(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": (Utc::now().timestamp() - st.started_at).max(0),
+    }))
+}
+
+// ============================================================================
+// Auth guards
+// ============================================================================
+
+fn check_gateway_auth(cfg: &AppConfig, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = cfg.gateway_api_key.as_deref() else {
+        return Ok(());
+    };
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+    let x_api = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    if bearer == Some(expected) || x_api == Some(expected) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": { "message": "Invalid or missing gateway API key", "type": "authentication_error" } })),
+    )
+        .into_response())
+}
+
+fn check_admin_auth(cfg: &AppConfig, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = cfg.admin_token.as_deref() else {
+        return Ok(());
+    };
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    let x_tok = headers.get("x-admin-token").and_then(|v| v.to_str().ok());
+    if bearer == Some(expected) || x_tok == Some(expected) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Unauthorized admin token" })),
+    )
+        .into_response())
+}
+
+// ============================================================================
+// Inference Server Endpoints (/v1/*)
+// ============================================================================
+
+async fn handle_openai_chat(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+        return r;
+    }
+    run_inference(st, "/v1/chat/completions", WireFormat::OpenAiChat, body).await
+}
+
+async fn handle_claude_messages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+        return r;
+    }
+    run_inference(st, "/v1/messages", WireFormat::ClaudeMessages, body).await
+}
+
+async fn handle_openai_responses(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+        return r;
+    }
+    run_inference(st, "/v1/responses", WireFormat::OpenAiResponses, body).await
+}
+
+async fn handle_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_gateway_auth(&st.config, &headers) {
+        return r;
+    }
+    let now = Utc::now().timestamp();
+    let mut data = Vec::new();
+
+    // Add configured fallback route aliases first.
+    for route in st.db.list_routes().unwrap_or_default() {
+        data.push(json!({
+            "id": route.alias,
+            "object": "model",
+            "created": route.updated_at,
+            "owned_by": "route-rs-fallback",
+        }));
+    }
+
+    // Add live discovered local llama.cpp models.
+    let (local_ok, local_models, _) = st.local_llm.discover_models().await;
+    if local_ok {
+        for m in local_models {
+            data.push(json!({
+                "id": format!("local-llm/{m}"),
+                "object": "model",
+                "created": now,
+                "owned_by": "local-llm",
+            }));
+        }
+    }
+
+    // Add catalog models for all providers that have at least one enabled account (or local-llm).
+    for pid in ProviderId::ALL {
+        let has_acct = !st
+            .db
+            .list_provider_accounts(pid.as_str())
+            .unwrap_or_default()
+            .is_empty();
+        if !has_acct && *pid != ProviderId::LocalLlm {
+            continue;
+        }
+        for m in static_models_for(*pid) {
+            data.push(json!({
+                "id": format!("{}/{}", pid.as_str(), m.id),
+                "object": "model",
+                "created": now,
+                "owned_by": pid.as_str(),
+            }));
+        }
+    }
+
+    Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+async fn run_inference(
+    st: AppState,
+    endpoint: &'static str,
+    client_fmt: WireFormat,
+    raw_body: Value,
+) -> Response {
+    let started = Instant::now();
+    let req_body_str = if st.logs.log_payloads {
+        serde_json::to_string(&raw_body).ok()
+    } else {
+        None
+    };
+
+    let canon = parse_client_request(client_fmt, &raw_body);
+    let requested_model = canon.model.clone();
+    let candidates = resolve_candidates(&st.db, &requested_model);
+
+    if candidates.is_empty() {
+        let err_msg = format!(
+            "No enabled account or fallback route available for model '{requested_model}'. Add an account in the Dark Holo UI at {}",
+            st.config.base_url()
+        );
+        st.logs.record(RequestLog {
+            id: Uuid::new_v4().to_string(),
+            ts: Utc::now().timestamp_millis(),
+            endpoint: endpoint.into(),
+            client_format: client_fmt.as_str().into(),
+            requested_model: requested_model.clone(),
+            provider: "none".into(),
+            resolved_model: requested_model,
+            account_id: None,
+            account_label: None,
+            proxy_used: None,
+            status: 503,
+            stream: canon.stream,
+            latency_ms: started.elapsed().as_millis() as i64,
+            ttft_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            error: Some(err_msg.clone()),
+            request_body: req_body_str,
+            response_body: None,
+        });
+        return error_response(client_fmt, StatusCode::SERVICE_UNAVAILABLE, &err_msg);
+    }
+
+    let mut last_err = String::from("All upstream candidates failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut last_provider = String::from("none");
+    let mut last_resolved = requested_model.clone();
+
+    for cand in candidates {
+        last_provider = cand.provider.as_str().to_string();
+        last_resolved = cand.model.clone();
+
+        // Refresh OAuth token if near expiry.
+        let fresh_account = match &cand.account {
+            Some(a) => match st.oauth.ensure_fresh_token(a).await {
+                Ok(updated) => Some(updated),
+                Err(e) => {
+                    let msg = format!("Token refresh error: {e}");
+                    let _ = st.db.set_account_cooldown(
+                        &a.id,
+                        Utc::now().timestamp() + 120,
+                        Some(&msg),
+                    );
+                    last_err = msg;
+                    continue;
+                }
+            },
+            None => None,
+        };
+
+        let dispatch = match dispatch_to_provider(
+            cand.provider,
+            &cand.model,
+            fresh_account.as_ref(),
+            &canon,
+            &st.proxies,
+            &st.local_llm,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                last_err = e.to_string();
+                if let Some(a) = &fresh_account {
+                    let _ = st.db.set_account_cooldown(
+                        &a.id,
+                        Utc::now().timestamp() + 20,
+                        Some(&last_err),
+                    );
+                }
+                continue;
+            }
+        };
+
+        let up_status = dispatch.response.status();
+        if !up_status.is_success() {
+            let err_body = dispatch.response.text().await.unwrap_or_default();
+            last_status = StatusCode::from_u16(up_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            last_err = format!("{} HTTP {}: {}", cand.provider.as_str(), up_status.as_u16(), err_body);
+            if let Some(a) = &fresh_account
+                && let Some(cd) = cooldown_secs_for_status(up_status.as_u16())
+            {
+                let _ = st
+                    .db
+                    .set_account_cooldown(&a.id, Utc::now().timestamp() + cd, Some(&last_err));
+            }
+            // Retry next fallback on 401/403/429/5xx; surface 400 directly.
+            if up_status.as_u16() == 400 {
+                break;
+            }
+            continue;
+        }
+
+        // Clear any prior error on success.
+        if let Some(a) = &fresh_account
+            && (a.cooldown_until > 0 || a.last_error.is_some())
+        {
+            let _ = st.db.set_account_cooldown(&a.id, 0, None);
+        }
+
+        let acct_id = fresh_account.as_ref().map(|a| a.id.clone());
+        let acct_label = fresh_account.as_ref().map(|a| a.label.clone());
+        let proxy_used = dispatch.proxy_used;
+        let up_fmt = dispatch.upstream_format;
+
+        // Case A: Client requested streaming SSE -> translate upstream SSE live!
+        if canon.stream {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+            let logs = Arc::clone(&st.logs);
+            let req_model_log = requested_model.clone();
+            let res_model_log = cand.model.clone();
+            let prov_name = cand.provider.as_str().to_string();
+
+            tokio::spawn(async move {
+                let mut encoder = ClientSseEncoder::new(client_fmt, res_model_log.clone());
+                let mut collected = CollectedResponse::default();
+                let mut ttft_ms: Option<i64> = None;
+
+                if dispatch.upstream_streaming {
+                    let mut byte_stream = dispatch.response.bytes_stream();
+                    let mut buf = String::new();
+                    let mut cur_event: Option<String> = None;
+
+                    while let Some(chunk_res) = byte_stream.next().await {
+                        let Ok(chunk) = chunk_res else { break };
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(nl) = buf.find('\n') {
+                            let line = buf[..nl].trim_end_matches('\r').to_string();
+                            buf.drain(..=nl);
+                            if line.is_empty() {
+                                cur_event = None;
+                                continue;
+                            }
+                            if let Some(ev) = line.strip_prefix("event:") {
+                                cur_event = Some(ev.trim().to_string());
+                            } else if let Some(data) = line.strip_prefix("data:") {
+                                let events = parse_upstream_sse(up_fmt, cur_event.as_deref(), data);
+                                for ev in events {
+                                    if ttft_ms.is_none() {
+                                        ttft_ms = Some(started.elapsed().as_millis() as i64);
+                                    }
+                                    collected.apply(&ev);
+                                    for frame in encoder.encode(&ev) {
+                                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(txt) = dispatch.response.text().await
+                    && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                {
+                    ttft_ms = Some(started.elapsed().as_millis() as i64);
+                    collected = parse_upstream_json(up_fmt, &val);
+                    if !collected.text.is_empty() {
+                        for f in encoder.encode(&crate::translator::StreamEvent::TextDelta(
+                            collected.text.clone(),
+                        )) {
+                            let _ = tx.send(Ok(Bytes::from(f))).await;
+                        }
+                    }
+                }
+
+                for frame in encoder.finish_frames(&collected) {
+                    let _ = tx.send(Ok(Bytes::from(frame))).await;
+                }
+
+                let resp_summary = if logs.log_payloads {
+                    serde_json::to_string(&format_client_json(client_fmt, &res_model_log, &collected))
+                        .ok()
+                } else {
+                    None
+                };
+
+                logs.record(RequestLog {
+                    id: Uuid::new_v4().to_string(),
+                    ts: Utc::now().timestamp_millis(),
+                    endpoint: endpoint.into(),
+                    client_format: client_fmt.as_str().into(),
+                    requested_model: req_model_log,
+                    provider: prov_name,
+                    resolved_model: res_model_log,
+                    account_id: acct_id,
+                    account_label: acct_label,
+                    proxy_used,
+                    status: 200,
+                    stream: true,
+                    latency_ms: started.elapsed().as_millis() as i64,
+                    ttft_ms,
+                    input_tokens: collected.input_tokens,
+                    output_tokens: collected.output_tokens,
+                    error: None,
+                    request_body: req_body_str,
+                    response_body: resp_summary,
+                });
+            });
+
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-route-provider", cand.provider.as_str())
+                .body(Body::from_stream(ReceiverStream::new(rx)))
+                .unwrap();
+        }
+
+        // Case B: Client requested non-streaming JSON (also drains Codex forced-SSE into JSON).
+        let mut collected = CollectedResponse::default();
+        let mut ttft_ms: Option<i64> = None;
+        if dispatch.upstream_streaming {
+            let mut byte_stream = dispatch.response.bytes_stream();
+            let mut buf = String::new();
+            let mut cur_event: Option<String> = None;
+            while let Some(chunk_res) = byte_stream.next().await {
+                let Ok(chunk) = chunk_res else { break };
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(nl) = buf.find('\n') {
+                    let line = buf[..nl].trim_end_matches('\r').to_string();
+                    buf.drain(..=nl);
+                    if line.is_empty() {
+                        cur_event = None;
+                        continue;
+                    }
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        cur_event = Some(ev.trim().to_string());
+                    } else if let Some(data) = line.strip_prefix("data:") {
+                        for ev in parse_upstream_sse(up_fmt, cur_event.as_deref(), data) {
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(started.elapsed().as_millis() as i64);
+                            }
+                            collected.apply(&ev);
+                        }
+                    }
+                }
+            }
+        } else {
+            let text = dispatch.response.text().await.unwrap_or_default();
+            ttft_ms = Some(started.elapsed().as_millis() as i64);
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                collected = parse_upstream_json(up_fmt, &val);
+            } else {
+                collected.text = text;
+            }
+        }
+
+        let out_json = format_client_json(client_fmt, &cand.model, &collected);
+        let resp_str = if st.logs.log_payloads {
+            serde_json::to_string(&out_json).ok()
+        } else {
+            None
+        };
+        st.logs.record(RequestLog {
+            id: Uuid::new_v4().to_string(),
+            ts: Utc::now().timestamp_millis(),
+            endpoint: endpoint.into(),
+            client_format: client_fmt.as_str().into(),
+            requested_model,
+            provider: cand.provider.as_str().into(),
+            resolved_model: cand.model,
+            account_id: acct_id,
+            account_label: acct_label,
+            proxy_used,
+            status: 200,
+            stream: false,
+            latency_ms: started.elapsed().as_millis() as i64,
+            ttft_ms,
+            input_tokens: collected.input_tokens,
+            output_tokens: collected.output_tokens,
+            error: None,
+            request_body: req_body_str,
+            response_body: resp_str,
+        });
+        return (
+            StatusCode::OK,
+            [(
+                header::HeaderName::from_static("x-route-provider"),
+                header::HeaderValue::from_str(cand.provider.as_str())
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("unknown")),
+            )],
+            Json(out_json),
+        )
+            .into_response();
+    }
+
+    st.logs.record(RequestLog {
+        id: Uuid::new_v4().to_string(),
+        ts: Utc::now().timestamp_millis(),
+        endpoint: endpoint.into(),
+        client_format: client_fmt.as_str().into(),
+        requested_model,
+        provider: last_provider,
+        resolved_model: last_resolved,
+        account_id: None,
+        account_label: None,
+        proxy_used: None,
+        status: last_status.as_u16() as i32,
+        stream: canon.stream,
+        latency_ms: started.elapsed().as_millis() as i64,
+        ttft_ms: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        error: Some(last_err.clone()),
+        request_body: req_body_str,
+        response_body: None,
+    });
+    error_response(client_fmt, last_status, &last_err)
+}
+
+fn error_response(fmt: WireFormat, status: StatusCode, msg: &str) -> Response {
+    let body = match fmt {
+        WireFormat::ClaudeMessages => json!({
+            "type": "error",
+            "error": { "type": "api_error", "message": msg }
+        }),
+        _ => json!({
+            "error": { "message": msg, "type": "upstream_error" }
+        }),
+    };
+    (status, Json(body)).into_response()
+}
+
+// ============================================================================
+// Admin & Dark Holo Web UI API (/api/*)
+// ============================================================================
+
+async fn api_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "base_url": st.config.base_url(),
+        "data_dir": st.config.data_dir,
+        "default_proxy": st.config.default_proxy_url,
+        "gateway_auth_enabled": st.config.gateway_api_key.is_some(),
+        "log_payloads": st.logs.log_payloads,
+        "uptime_secs": (Utc::now().timestamp() - st.started_at).max(0),
+        "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+    }))
+    .into_response()
+}
+
+async fn api_stats(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.stats() {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_providers(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let list: Vec<Value> = ProviderId::ALL
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.as_str(),
+                "name": p.display_name(),
+                "supports_oauth": p.supports_oauth(),
+                "default_base_url": p.default_base_url(),
+                "models": static_models_for(*p),
+            })
+        })
+        .collect();
+    Json(list).into_response()
+}
+
+async fn api_list_accounts(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.list_accounts() {
+        Ok(accts) => Json(accts.iter().map(Account::to_public).collect::<Vec<_>>()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddAccountReq {
+    provider: String,
+    label: Option<String>,
+    auth_type: Option<String>,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    base_url: Option<String>,
+    proxy_url: Option<String>,
+    priority: Option<i32>,
+    extra: Option<Value>,
+}
+
+async fn api_add_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddAccountReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let Some(pid) = ProviderId::parse(&req.provider) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Unsupported provider '{}'", req.provider) })),
+        )
+            .into_response();
+    };
+    let token = req.access_token.unwrap_or_default().trim().to_string();
+    let auth_type = req.auth_type.unwrap_or_else(|| {
+        if token.starts_with("sk-ant-oat") {
+            "oauth".into()
+        } else if pid == ProviderId::LocalLlm && token.is_empty() {
+            "none".into()
+        } else {
+            "apikey".into()
+        }
+    });
+    if token.is_empty() && pid != ProviderId::LocalLlm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "access_token / API key is required" })),
+        )
+            .into_response();
+    }
+    let label = req
+        .label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{} account", pid.display_name()));
+
+    let acct = Account {
+        id: Uuid::new_v4().to_string(),
+        provider: pid.as_str().into(),
+        label,
+        auth_type,
+        access_token: token,
+        refresh_token: req.refresh_token.filter(|s| !s.trim().is_empty()),
+        expires_at: None,
+        base_url: req.base_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        proxy_url: req.proxy_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        email: None,
+        extra_json: req
+            .extra
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "{}".into()),
+        priority: req.priority.unwrap_or(100),
+        enabled: true,
+        cooldown_until: 0,
+        last_error: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    match st.db.upsert_account(acct) {
+        Ok(saved) => (StatusCode::CREATED, Json(saved.to_public())).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchAccountReq {
+    label: Option<String>,
+    enabled: Option<bool>,
+    priority: Option<i32>,
+    proxy_url: Option<String>,
+    base_url: Option<String>,
+    extra: Option<Value>,
+}
+
+async fn api_patch_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PatchAccountReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let Ok(Some(mut acct)) = st.db.get_account(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Account not found" }))).into_response();
+    };
+    if let Some(l) = req.label {
+        acct.label = l;
+    }
+    if let Some(e) = req.enabled {
+        acct.enabled = e;
+    }
+    if let Some(p) = req.priority {
+        acct.priority = p;
+    }
+    if let Some(px) = req.proxy_url {
+        let t = px.trim().to_string();
+        acct.proxy_url = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(bu) = req.base_url {
+        let t = bu.trim().to_string();
+        acct.base_url = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(ex) = req.extra {
+        acct.extra_json = ex.to_string();
+    }
+    match st.db.upsert_account(acct) {
+        Ok(saved) => Json(saved.to_public()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_delete_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.delete_account(&id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_clear_cooldown(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.set_account_cooldown(&id, 0, None) {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_test_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let Ok(Some(acct)) = st.db.get_account(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Account not found" }))).into_response();
+    };
+    let fresh = match st.oauth.ensure_fresh_token(&acct).await {
+        Ok(a) => a,
+        Err(e) => return Json(json!({ "ok": false, "status": 401, "detail": e.to_string() })).into_response(),
+    };
+    match probe_account(&fresh, &st.proxies, &st.local_llm).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => Json(json!({ "ok": false, "status": 0, "detail": e.to_string() })).into_response(),
+    }
+}
+
+// ============================================================================
+// OAuth endpoints
+// ============================================================================
+
+#[derive(Deserialize)]
+struct OAuthStartReq {
+    provider: String,
+    label: Option<String>,
+    proxy_url: Option<String>,
+}
+
+async fn api_oauth_start(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthStartReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st
+        .oauth
+        .start_flow(&req.provider, &st.config.base_url(), req.label, req.proxy_url)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthCompleteReq {
+    state: Option<String>,
+    code: String,
+}
+
+async fn api_oauth_complete(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthCompleteReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.oauth.complete_flow(req.state.as_deref(), &req.code).await {
+        Ok(acct) => Json(acct.to_public()).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn api_oauth_cb_antigravity(
+    State(st): State<AppState>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Html<String> {
+    if let Some(err) = q.error {
+        return Html(format!(
+            "<!doctype html><html><body style='background:#0c0c0c;color:#ff5555;font-family:monospace;padding:32px'>\
+             <h2>Antigravity OAuth Error</h2><p>{err}</p></body></html>"
+        ));
+    }
+    let Some(code) = q.code else {
+        return Html(
+            "<!doctype html><html><body style='background:#0c0c0c;color:#ff5555;font-family:monospace;padding:32px'>\
+             <h2>Missing OAuth code</h2></body></html>"
+                .into(),
+        );
+    };
+    match st.oauth.complete_flow(q.state.as_deref(), &code).await {
+        Ok(acct) => Html(format!(
+            "<!doctype html><html><body style='background:#0c0c0c;color:#e8e8e8;font-family:monospace;padding:32px'>\
+             <h2 style='color:#33b5e5'>Antigravity Connected</h2>\
+             <p>Account <b>{}</b> saved in route-rs. You can close this tab and return to the dashboard.</p>\
+             <script>if(window.opener){{window.opener.postMessage({{type:'oauth_done'}},'*');}}</script>\
+             </body></html>",
+            acct.label
+        )),
+        Err(e) => Html(format!(
+            "<!doctype html><html><body style='background:#0c0c0c;color:#ff5555;font-family:monospace;padding:32px'>\
+             <h2>Antigravity Exchange Failed</h2><p>{e}</p></body></html>"
+        )),
+    }
+}
+
+// ============================================================================
+// Routes, Logs, and Local llama.cpp API
+// ============================================================================
+
+async fn api_list_routes(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.list_routes() {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsertRouteReq {
+    alias: String,
+    targets: Vec<String>,
+}
+
+async fn api_upsert_route(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertRouteReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let alias = req.alias.trim().to_string();
+    let targets: Vec<String> = req
+        .targets
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if alias.is_empty() || targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "alias and at least one target are required" })),
+        )
+            .into_response();
+    }
+    match st.db.upsert_route(&alias, &targets) {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_delete_route(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(alias): Path<String>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.delete_route(&alias) {
+        Ok(d) => Json(json!({ "deleted": d })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    limit: Option<usize>,
+    provider: Option<String>,
+}
+
+async fn api_list_logs(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let prov = q.provider.as_deref().filter(|s| !s.trim().is_empty());
+    match st.db.list_logs(q.limit.unwrap_or(100), prov, false) {
+        Ok(logs) => Json(logs).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_get_log(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.get_log(&id) {
+        Ok(Some(log)) => Json(log).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Log not found" }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.clear_logs() {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_logs_stream(
+    State(st): State<AppState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = st.logs.subscribe();
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|item| async move {
+        match item {
+            Ok(log) => {
+                let data = serde_json::to_string(&log).ok()?;
+                Some(Ok(Event::default().event("log").data(data)))
+            }
+            Err(_) => None,
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn api_local_llm_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    Json(st.local_llm.status().await).into_response()
+}
+
+async fn api_local_llm_save(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(cfg): Json<LocalLlmConfig>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.local_llm.save_config(&cfg) {
+        Ok(_) => Json(st.local_llm.status().await).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_local_llm_start(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.local_llm.start_managed() {
+        Ok(pid) => Json(json!({ "ok": true, "pid": pid })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_local_llm_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    st.local_llm.stop_managed();
+    Json(json!({ "ok": true })).into_response()
+}

@@ -1,0 +1,186 @@
+//! Provider definitions, static model catalogs, and model-to-provider routing.
+
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderId {
+    Claude,
+    Codex,
+    Antigravity,
+    CommandCode,
+    OpencodeGo,
+    Openrouter,
+    LocalLlm,
+}
+
+impl ProviderId {
+    pub const ALL: &'static [ProviderId] = &[
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Antigravity,
+        ProviderId::CommandCode,
+        ProviderId::OpencodeGo,
+        ProviderId::Openrouter,
+        ProviderId::LocalLlm,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderId::Claude => "claude",
+            ProviderId::Codex => "codex",
+            ProviderId::Antigravity => "antigravity",
+            ProviderId::CommandCode => "command-code",
+            ProviderId::OpencodeGo => "opencode-go",
+            ProviderId::Openrouter => "openrouter",
+            ProviderId::LocalLlm => "local-llm",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ProviderId::Claude => "Claude",
+            ProviderId::Codex => "Codex (OpenAI)",
+            ProviderId::Antigravity => "Antigravity (Google)",
+            ProviderId::CommandCode => "Command Code",
+            ProviderId::OpencodeGo => "OpenCode Go",
+            ProviderId::Openrouter => "OpenRouter",
+            ProviderId::LocalLlm => "llama.cpp / Local LLM",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "cc" | "anthropic" => Some(ProviderId::Claude),
+            "codex" | "cx" | "openai-codex" => Some(ProviderId::Codex),
+            "antigravity" | "agy" | "ag" => Some(ProviderId::Antigravity),
+            "command-code" | "commandcode" | "cmd" => Some(ProviderId::CommandCode),
+            "opencode-go" | "opencode" | "oc-go" => Some(ProviderId::OpencodeGo),
+            "openrouter" | "or" => Some(ProviderId::Openrouter),
+            "local-llm" | "local" | "llama" | "llamacpp" | "llama.cpp" | "ollama" => {
+                Some(ProviderId::LocalLlm)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn supports_oauth(&self) -> bool {
+        matches!(self, ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity)
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            ProviderId::Claude => "https://api.anthropic.com/v1/messages",
+            ProviderId::Codex => "https://chatgpt.com/backend-api/codex/responses",
+            ProviderId::Antigravity => "https://daily-cloudcode-pa.googleapis.com",
+            ProviderId::CommandCode => "https://api.commandcode.ai",
+            ProviderId::OpencodeGo => "https://opencode.ai/zen/go/v1",
+            ProviderId::Openrouter => "https://openrouter.ai/api/v1",
+            ProviderId::LocalLlm => "http://127.0.0.1:8080/v1",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub provider: String,
+    pub name: String,
+    pub target_format: String, // "openai" | "claude" | "openai-responses" | "antigravity"
+    pub context_length: u32,
+}
+
+pub fn static_models_for(provider: ProviderId) -> Vec<ModelInfo> {
+    let p = provider.as_str().to_string();
+    let m = |id: &str, name: &str, fmt: &str, ctx: u32| ModelInfo {
+        id: id.to_string(),
+        provider: p.clone(),
+        name: name.to_string(),
+        target_format: fmt.to_string(),
+        context_length: ctx,
+    };
+
+    match provider {
+        ProviderId::Claude => vec![
+            m("claude-opus-4-7", "Claude Opus 4.7", "claude", 1_000_000),
+            m("claude-opus-4-6", "Claude Opus 4.6", "claude", 1_000_000),
+            m("claude-sonnet-4-6", "Claude Sonnet 4.6", "claude", 200_000),
+            m("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5", "claude", 200_000),
+            m("claude-haiku-4-5-20251001", "Claude Haiku 4.5", "claude", 200_000),
+        ],
+        ProviderId::Codex => vec![
+            m("gpt-5.4", "GPT-5.4 (Codex)", "openai-responses", 400_000),
+            m("gpt-5.4-mini", "GPT-5.4 Mini (Codex)", "openai-responses", 400_000),
+            m("gpt-5.3-codex", "GPT-5.3 Codex", "openai-responses", 400_000),
+            m("gpt-5.2-codex", "GPT-5.2 Codex", "openai-responses", 400_000),
+            m("gpt-5.1-codex", "GPT-5.1 Codex", "openai-responses", 400_000),
+            m("gpt-5.1-codex-mini", "GPT-5.1 Codex Mini", "openai-responses", 400_000),
+        ],
+        ProviderId::Antigravity => vec![
+            m("gemini-3-flash", "Gemini 3 Flash", "antigravity", 1_000_000),
+            m("gemini-3.1-pro-high", "Gemini 3.1 Pro High", "antigravity", 1_000_000),
+            m("gemini-3.1-pro-low", "Gemini 3.1 Pro Low", "antigravity", 1_000_000),
+            m("claude-opus-4-6-thinking", "Claude Opus 4.6 Thinking (AGY)", "antigravity", 200_000),
+            m("claude-sonnet-4-6", "Claude Sonnet 4.6 (AGY)", "antigravity", 200_000),
+            m("gpt-oss-120b-medium", "GPT-OSS 120B (AGY)", "antigravity", 131_072),
+        ],
+        ProviderId::CommandCode => vec![
+            m("claude-opus-4-7", "Claude Opus 4.7 (CC)", "openai", 200_000),
+            m("claude-opus-4-6", "Claude Opus 4.6 (CC)", "openai", 200_000),
+            m("claude-sonnet-4-6", "Claude Sonnet 4.6 (CC)", "openai", 200_000),
+            m("gpt-5.4", "GPT-5.4 (CC)", "openai", 256_000),
+            m("gpt-5.3-codex", "GPT-5.3 Codex (CC)", "openai", 256_000),
+            m("deepseek/deepseek-v4-pro", "DeepSeek V4 Pro (CC)", "openai", 131_072),
+        ],
+        ProviderId::OpencodeGo => vec![
+            m("glm-5.3", "GLM-5.3", "openai", 200_000),
+            m("glm-5.3-flash", "GLM-5.3 Flash", "openai", 200_000),
+            m("glm-5.2", "GLM-5.2", "openai", 200_000),
+            m("kimi-k2.7-code", "Kimi K2.7 Code", "openai", 200_000),
+            m("kimi-k3.1-pro", "Kimi K3.1 Pro", "openai", 1_048_576),
+            m("qwen3.6-plus", "Qwen3.6 Plus", "claude", 200_000),
+            m("minimax-m3", "MiniMax M3", "claude", 1_048_576),
+            m("mimo-v2.5-pro", "MiMo-V2.5 Pro", "openai", 200_000),
+        ],
+        ProviderId::Openrouter => vec![
+            m("anthropic/claude-sonnet-4", "Claude Sonnet 4 (OR)", "openai", 200_000),
+            m("openai/gpt-4.1", "GPT-4.1 (OR)", "openai", 1_047_576),
+            m("google/gemini-2.5-pro", "Gemini 2.5 Pro (OR)", "openai", 1_048_576),
+            m("deepseek/deepseek-r1", "DeepSeek R1 (OR)", "openai", 163_840),
+            m("qwen/qwen3-coder:free", "Qwen3 Coder Free (OR)", "openai", 262_144),
+        ],
+        ProviderId::LocalLlm => vec![m("local", "Active llama.cpp / Local Model", "openai", 32_768)],
+    }
+}
+
+/// Parse a target string into `(ProviderId, model_id)`.
+/// Supports explicit prefixes (`claude/claude-sonnet-4-6`, `cc/claude-opus-4-6`,
+/// `cx/gpt-5.4`, `agy/gemini-3-flash`, `cmd/gpt-5.4`, `opencode-go/glm-5.3`,
+/// `openrouter/anthropic/claude-sonnet-4`, `local/qwen2.5`) or heuristic fallback.
+pub fn parse_provider_model(spec: &str) -> (ProviderId, String) {
+    let trimmed = spec.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('/')
+        && let Some(pid) = ProviderId::parse(prefix)
+    {
+        return (pid, rest.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("claude-") {
+        return (ProviderId::Claude, trimmed.to_string());
+    }
+    if lower.contains("codex") || lower.starts_with("gpt-5") || lower.starts_with("gpt-6") {
+        return (ProviderId::Codex, trimmed.to_string());
+    }
+    if lower.starts_with("gemini-") {
+        return (ProviderId::Antigravity, trimmed.to_string());
+    }
+    if lower.starts_with("glm-") || lower.starts_with("kimi-") || lower.starts_with("mimo-") {
+        return (ProviderId::OpencodeGo, trimmed.to_string());
+    }
+    if trimmed.contains('/') {
+        // Unrecognized `org/model` slug defaults to OpenRouter.
+        return (ProviderId::Openrouter, trimmed.to_string());
+    }
+    // Plain local model name fallback
+    (ProviderId::LocalLlm, trimmed.to_string())
+}

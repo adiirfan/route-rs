@@ -1,0 +1,774 @@
+//! Bundled SQLite persistence for accounts, routes/combos, request logs, and settings.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub provider: String, // claude | codex | antigravity | command-code | opencode-go | openrouter | local-llm
+    pub label: String,
+    pub auth_type: String, // oauth | apikey | none
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>, // unix seconds
+    pub base_url: Option<String>,
+    pub proxy_url: Option<String>,
+    pub email: Option<String>,
+    pub extra_json: String, // provider-specific metadata (projectId, workspaceId, cliUserID, etc.)
+    pub priority: i32,
+    pub enabled: bool,
+    pub cooldown_until: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PublicAccount {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub auth_type: String,
+    pub token_preview: String,
+    pub has_refresh_token: bool,
+    pub expires_at: Option<i64>,
+    pub base_url: Option<String>,
+    pub proxy_url: Option<String>,
+    pub email: Option<String>,
+    pub extra: serde_json::Value,
+    pub priority: i32,
+    pub enabled: bool,
+    pub cooldown_until: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Account {
+    pub fn to_public(&self) -> PublicAccount {
+        let preview = if self.access_token.is_empty() {
+            "(none)".to_string()
+        } else if self.access_token.len() <= 10 {
+            "••••".to_string()
+        } else {
+            let head: String = self.access_token.chars().take(6).collect();
+            let tail: String = self
+                .access_token
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("{head}…{tail}")
+        };
+        let extra = serde_json::from_str(&self.extra_json).unwrap_or(serde_json::json!({}));
+        PublicAccount {
+            id: self.id.clone(),
+            provider: self.provider.clone(),
+            label: self.label.clone(),
+            auth_type: self.auth_type.clone(),
+            token_preview: preview,
+            has_refresh_token: self.refresh_token.as_ref().is_some_and(|s| !s.is_empty()),
+            expires_at: self.expires_at,
+            base_url: self.base_url.clone(),
+            proxy_url: self.proxy_url.clone(),
+            email: self.email.clone(),
+            extra,
+            priority: self.priority,
+            enabled: self.enabled,
+            cooldown_until: self.cooldown_until,
+            last_error: self.last_error.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    pub fn extra_value(&self) -> serde_json::Value {
+        serde_json::from_str(&self.extra_json).unwrap_or(serde_json::json!({}))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FallbackRoute {
+    pub alias: String,       // e.g. "smart", "fast", "claude-sonnet-4-6"
+    pub targets: Vec<String>, // ordered list of "provider/model", e.g. ["claude/claude-sonnet-4-6", "antigravity/claude-sonnet-4-6", "local-llm/qwen2.5-coder"]
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RequestLog {
+    pub id: String,
+    pub ts: i64,
+    pub endpoint: String,
+    pub client_format: String,
+    pub requested_model: String,
+    pub provider: String,
+    pub resolved_model: String,
+    pub account_id: Option<String>,
+    pub account_label: Option<String>,
+    pub proxy_used: Option<String>,
+    pub status: i32,
+    pub stream: bool,
+    pub latency_ms: i64,
+    pub ttft_ms: Option<i64>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub error: Option<String>,
+    pub request_body: Option<String>,
+    pub response_body: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StatsSummary {
+    pub total_requests: i64,
+    pub success_requests: i64,
+    pub error_requests: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub avg_latency_ms: i64,
+    pub by_provider: Vec<ProviderStat>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderStat {
+    pub provider: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub avg_latency_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalLlmConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub binary_path: String,
+    pub model_path: String,
+    pub host: String,
+    pub port: u16,
+    pub ctx_size: u32,
+    pub gpu_layers: i32,
+    pub extra_args: String,
+    pub auto_start: bool,
+}
+
+impl Default for LocalLlmConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            binary_path: "llama-server".into(),
+            model_path: String::new(),
+            host: "127.0.0.1".into(),
+            port: 8080,
+            ctx_size: 8192,
+            gpu_layers: -1,
+            extra_args: String::new(),
+            auto_start: false,
+        }
+    }
+}
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("create dir {parent:?}"))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("open sqlite {path:?}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                label TEXT NOT NULL,
+                auth_type TEXT NOT NULL,
+                access_token TEXT NOT NULL,
+                refresh_token TEXT,
+                expires_at INTEGER,
+                base_url TEXT,
+                proxy_url TEXT,
+                email TEXT,
+                extra_json TEXT NOT NULL DEFAULT '{}',
+                priority INTEGER NOT NULL DEFAULT 100,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                cooldown_until INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS routes (
+                alias TEXT PRIMARY KEY,
+                targets_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id TEXT PRIMARY KEY,
+                ts INTEGER NOT NULL,
+                endpoint TEXT NOT NULL,
+                client_format TEXT NOT NULL,
+                requested_model TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                resolved_model TEXT NOT NULL,
+                account_id TEXT,
+                account_label TEXT,
+                proxy_used TEXT,
+                status INTEGER NOT NULL,
+                stream INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                ttft_ms INTEGER,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                request_body TEXT,
+                response_body TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_logs_ts ON request_logs(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_logs_provider ON request_logs(provider);
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, provider, label, auth_type, access_token, refresh_token, expires_at,
+                    base_url, proxy_url, email, extra_json, priority, enabled, cooldown_until,
+                    last_error, created_at, updated_at
+             FROM accounts
+             ORDER BY provider ASC, priority ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_account)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_provider_accounts(&self, provider: &str) -> Result<Vec<Account>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, provider, label, auth_type, access_token, refresh_token, expires_at,
+                    base_url, proxy_url, email, extra_json, priority, enabled, cooldown_until,
+                    last_error, created_at, updated_at
+             FROM accounts
+             WHERE provider = ?1 AND enabled = 1
+             ORDER BY priority ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![provider], row_to_account)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_account(&self, id: &str) -> Result<Option<Account>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, provider, label, auth_type, access_token, refresh_token, expires_at,
+                    base_url, proxy_url, email, extra_json, priority, enabled, cooldown_until,
+                    last_error, created_at, updated_at
+             FROM accounts WHERE id = ?1",
+            params![id],
+            row_to_account,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_account(&self, mut acct: Account) -> Result<Account> {
+        let now = Utc::now().timestamp();
+        if acct.id.is_empty() {
+            acct.id = Uuid::new_v4().to_string();
+        }
+        if acct.created_at == 0 {
+            acct.created_at = now;
+        }
+        acct.updated_at = now;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO accounts (
+                id, provider, label, auth_type, access_token, refresh_token, expires_at,
+                base_url, proxy_url, email, extra_json, priority, enabled, cooldown_until,
+                last_error, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+             ON CONFLICT(id) DO UPDATE SET
+                provider=excluded.provider,
+                label=excluded.label,
+                auth_type=excluded.auth_type,
+                access_token=excluded.access_token,
+                refresh_token=excluded.refresh_token,
+                expires_at=excluded.expires_at,
+                base_url=excluded.base_url,
+                proxy_url=excluded.proxy_url,
+                email=excluded.email,
+                extra_json=excluded.extra_json,
+                priority=excluded.priority,
+                enabled=excluded.enabled,
+                cooldown_until=excluded.cooldown_until,
+                last_error=excluded.last_error,
+                updated_at=excluded.updated_at",
+            params![
+                acct.id,
+                acct.provider,
+                acct.label,
+                acct.auth_type,
+                acct.access_token,
+                acct.refresh_token,
+                acct.expires_at,
+                acct.base_url,
+                acct.proxy_url,
+                acct.email,
+                acct.extra_json,
+                acct.priority,
+                if acct.enabled { 1 } else { 0 },
+                acct.cooldown_until,
+                acct.last_error,
+                acct.created_at,
+                acct.updated_at
+            ],
+        )?;
+        Ok(acct)
+    }
+
+    pub fn update_account_tokens(
+        &self,
+        id: &str,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        if let Some(rt) = refresh_token {
+            conn.execute(
+                "UPDATE accounts SET access_token=?1, refresh_token=?2, expires_at=?3, last_error=NULL, updated_at=?4 WHERE id=?5",
+                params![access_token, rt, expires_at, now, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE accounts SET access_token=?1, expires_at=?2, last_error=NULL, updated_at=?3 WHERE id=?4",
+                params![access_token, expires_at, now, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_account_cooldown(&self, id: &str, cooldown_until: i64, err: Option<&str>) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE accounts SET cooldown_until=?1, last_error=?2, updated_at=?3 WHERE id=?4",
+            params![cooldown_until, err, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn list_routes(&self) -> Result<Vec<FallbackRoute>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT alias, targets_json, updated_at FROM routes ORDER BY alias ASC")?;
+        let rows = stmt.query_map([], |row| {
+            let alias: String = row.get(0)?;
+            let tj: String = row.get(1)?;
+            let updated_at: i64 = row.get(2)?;
+            let targets: Vec<String> = serde_json::from_str(&tj).unwrap_or_default();
+            Ok(FallbackRoute {
+                alias,
+                targets,
+                updated_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_route(&self, alias: &str) -> Result<Option<FallbackRoute>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT alias, targets_json, updated_at FROM routes WHERE alias = ?1",
+            params![alias],
+            |row| {
+                let alias: String = row.get(0)?;
+                let tj: String = row.get(1)?;
+                let updated_at: i64 = row.get(2)?;
+                let targets: Vec<String> = serde_json::from_str(&tj).unwrap_or_default();
+                Ok(FallbackRoute {
+                    alias,
+                    targets,
+                    updated_at,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_route(&self, alias: &str, targets: &[String]) -> Result<FallbackRoute> {
+        let now = Utc::now().timestamp();
+        let tj = serde_json::to_string(targets)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO routes (alias, targets_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(alias) DO UPDATE SET targets_json=excluded.targets_json, updated_at=excluded.updated_at",
+            params![alias, tj, now],
+        )?;
+        Ok(FallbackRoute {
+            alias: alias.to_string(),
+            targets: targets.to_vec(),
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_route(&self, alias: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM routes WHERE alias = ?1", params![alias])?;
+        Ok(n > 0)
+    }
+
+    pub fn insert_log(&self, log: &RequestLog) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO request_logs (
+                id, ts, endpoint, client_format, requested_model, provider, resolved_model,
+                account_id, account_label, proxy_used, status, stream, latency_ms, ttft_ms,
+                input_tokens, output_tokens, error, request_body, response_body
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            params![
+                log.id,
+                log.ts,
+                log.endpoint,
+                log.client_format,
+                log.requested_model,
+                log.provider,
+                log.resolved_model,
+                log.account_id,
+                log.account_label,
+                log.proxy_used,
+                log.status,
+                if log.stream { 1 } else { 0 },
+                log.latency_ms,
+                log.ttft_ms,
+                log.input_tokens,
+                log.output_tokens,
+                log.error,
+                log.request_body,
+                log.response_body
+            ],
+        )?;
+        // Cap log table to 5,000 most recent rows so SQLite stays tiny across long runs.
+        conn.execute(
+            "DELETE FROM request_logs WHERE id IN (
+                SELECT id FROM request_logs ORDER BY ts DESC LIMIT -1 OFFSET 5000
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_logs(
+        &self,
+        limit: usize,
+        provider: Option<&str>,
+        include_bodies: bool,
+    ) -> Result<Vec<RequestLog>> {
+        let conn = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 500) as i64;
+        let sql = if provider.is_some() {
+            "SELECT id, ts, endpoint, client_format, requested_model, provider, resolved_model,
+                    account_id, account_label, proxy_used, status, stream, latency_ms, ttft_ms,
+                    input_tokens, output_tokens, error, request_body, response_body
+             FROM request_logs WHERE provider = ?1 ORDER BY ts DESC LIMIT ?2"
+        } else {
+            "SELECT id, ts, endpoint, client_format, requested_model, provider, resolved_model,
+                    account_id, account_label, proxy_used, status, stream, latency_ms, ttft_ms,
+                    input_tokens, output_tokens, error, request_body, response_body
+             FROM request_logs ORDER BY ts DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RequestLog> {
+            Ok(RequestLog {
+                id: row.get(0)?,
+                ts: row.get(1)?,
+                endpoint: row.get(2)?,
+                client_format: row.get(3)?,
+                requested_model: row.get(4)?,
+                provider: row.get(5)?,
+                resolved_model: row.get(6)?,
+                account_id: row.get(7)?,
+                account_label: row.get(8)?,
+                proxy_used: row.get(9)?,
+                status: row.get(10)?,
+                stream: row.get::<_, i32>(11)? != 0,
+                latency_ms: row.get(12)?,
+                ttft_ms: row.get(13)?,
+                input_tokens: row.get(14)?,
+                output_tokens: row.get(15)?,
+                error: row.get(16)?,
+                request_body: if include_bodies { row.get(17)? } else { None },
+                response_body: if include_bodies { row.get(18)? } else { None },
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(p) = provider {
+            for r in stmt.query_map(params![p, lim], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            for r in stmt.query_map(params![lim], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_log(&self, id: &str) -> Result<Option<RequestLog>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, ts, endpoint, client_format, requested_model, provider, resolved_model,
+                    account_id, account_label, proxy_used, status, stream, latency_ms, ttft_ms,
+                    input_tokens, output_tokens, error, request_body, response_body
+             FROM request_logs WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(RequestLog {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    endpoint: row.get(2)?,
+                    client_format: row.get(3)?,
+                    requested_model: row.get(4)?,
+                    provider: row.get(5)?,
+                    resolved_model: row.get(6)?,
+                    account_id: row.get(7)?,
+                    account_label: row.get(8)?,
+                    proxy_used: row.get(9)?,
+                    status: row.get(10)?,
+                    stream: row.get::<_, i32>(11)? != 0,
+                    latency_ms: row.get(12)?,
+                    ttft_ms: row.get(13)?,
+                    input_tokens: row.get(14)?,
+                    output_tokens: row.get(15)?,
+                    error: row.get(16)?,
+                    request_body: row.get(17)?,
+                    response_body: row.get(18)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn clear_logs(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM request_logs", [])?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<StatsSummary> {
+        let conn = self.conn.lock().unwrap();
+        let (total, ok, err, inp, outp, avg_lat): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status < 200 OR status >= 300 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(CAST(AVG(latency_ms) AS INTEGER), 0)
+             FROM request_logs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT provider, COUNT(*),
+                    COALESCE(SUM(CASE WHEN status < 200 OR status >= 300 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(CAST(AVG(latency_ms) AS INTEGER), 0)
+             FROM request_logs
+             GROUP BY provider
+             ORDER BY COUNT(*) DESC",
+        )?;
+        let mut by_provider = Vec::new();
+        for r in stmt.query_map([], |row| {
+            Ok(ProviderStat {
+                provider: row.get(0)?,
+                requests: row.get(1)?,
+                errors: row.get(2)?,
+                input_tokens: row.get(3)?,
+                output_tokens: row.get(4)?,
+                avg_latency_ms: row.get(5)?,
+            })
+        })? {
+            by_provider.push(r?);
+        }
+
+        Ok(StatsSummary {
+            total_requests: total,
+            success_requests: ok,
+            error_requests: err,
+            total_input_tokens: inp,
+            total_output_tokens: outp,
+            avg_latency_ms: avg_lat,
+            by_provider,
+        })
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM kv_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_local_llm_config(&self) -> LocalLlmConfig {
+        self.get_setting("local_llm_config")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_local_llm_config(&self, cfg: &LocalLlmConfig) -> Result<()> {
+        let json = serde_json::to_string(cfg)?;
+        self.set_setting("local_llm_config", &json)
+    }
+}
+
+fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: row.get(0)?,
+        provider: row.get(1)?,
+        label: row.get(2)?,
+        auth_type: row.get(3)?,
+        access_token: row.get(4)?,
+        refresh_token: row.get(5)?,
+        expires_at: row.get(6)?,
+        base_url: row.get(7)?,
+        proxy_url: row.get(8)?,
+        email: row.get(9)?,
+        extra_json: row.get(10)?,
+        priority: row.get(11)?,
+        enabled: row.get::<_, i32>(12)? != 0,
+        cooldown_until: row.get(13)?,
+        last_error: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_roundtrip_accounts_routes_and_logs() {
+        let dir = std::env::temp_dir().join(format!("route_rs_test_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("state.db")).unwrap();
+
+        let acct = db
+            .upsert_account(Account {
+                id: String::new(),
+                provider: "openrouter".into(),
+                label: "Main OR".into(),
+                auth_type: "apikey".into(),
+                access_token: "sk-or-v1-1234567890abcdef".into(),
+                refresh_token: None,
+                expires_at: None,
+                base_url: None,
+                proxy_url: None,
+                email: None,
+                extra_json: "{}".into(),
+                priority: 10,
+                enabled: true,
+                cooldown_until: 0,
+                last_error: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+        assert_eq!(acct.to_public().token_preview, "sk-or-…cdef");
+
+        db.upsert_route("smart", &["claude/claude-sonnet-4-6".into(), "openrouter/anthropic/claude-sonnet-4".into()])
+            .unwrap();
+        let route = db.get_route("smart").unwrap().unwrap();
+        assert_eq!(route.targets.len(), 2);
+
+        db.insert_log(&RequestLog {
+            id: Uuid::new_v4().to_string(),
+            ts: Utc::now().timestamp_millis(),
+            endpoint: "/v1/chat/completions".into(),
+            client_format: "openai".into(),
+            requested_model: "smart".into(),
+            provider: "openrouter".into(),
+            resolved_model: "anthropic/claude-sonnet-4".into(),
+            account_id: Some(acct.id.clone()),
+            account_label: Some(acct.label.clone()),
+            proxy_used: None,
+            status: 200,
+            stream: true,
+            latency_ms: 420,
+            ttft_ms: Some(110),
+            input_tokens: 150,
+            output_tokens: 90,
+            error: None,
+            request_body: Some("{\"model\":\"smart\"}".into()),
+            response_body: Some("{\"ok\":true}".into()),
+        })
+        .unwrap();
+
+        let st = db.stats().unwrap();
+        assert_eq!(st.total_requests, 1);
+        assert_eq!(st.total_input_tokens, 150);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

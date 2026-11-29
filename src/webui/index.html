@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>route-rs — Dark Holo AI Gateway</title>
+<style>
+  :root {
+    --bg: #0c0c0c;
+    --surface: #141414;
+    --surface2: #1c1c1c;
+    --border: #2a2a2a;
+    --holo: #33b5e5;
+    --holo-dim: rgba(51,181,229,0.16);
+    --green: #99cc00;
+    --amber: #ffbb33;
+    --red: #ff4444;
+    --text: #e8e8e8;
+    --muted: #8a8a8a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: Roboto, "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; }
+  header {
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:12px 18px; background:#090909; border-bottom:2px solid var(--holo);
+    position:sticky; top:0; z-index:20;
+  }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:0.6px; font-size:16px; }
+  .brand .dot { width:10px; height:10px; background:var(--holo); box-shadow:0 0 8px var(--holo); }
+  .brand span.sub { color:var(--muted); font-weight:400; font-size:12px; font-family:var(--mono); }
+  nav {
+    display:flex; overflow-x:auto; background:#101010; border-bottom:1px solid var(--border);
+    padding:0 12px;
+  }
+  nav button {
+    background:none; border:none; color:var(--muted); padding:12px 16px; cursor:pointer;
+    font-size:12px; font-weight:700; letter-spacing:1px; text-transform:uppercase;
+    border-bottom:3px solid transparent; white-space:nowrap;
+  }
+  nav button:hover { color:var(--text); }
+  nav button.active { color:var(--holo); border-bottom-color:var(--holo); }
+  main { max-width:1180px; margin:0 auto; padding:18px; }
+  .tab { display:none; }
+  .tab.active { display:block; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; margin-bottom:16px; }
+  .card {
+    background:var(--surface); border:1px solid var(--border); padding:14px 16px; margin-bottom:14px;
+  }
+  .card h3 {
+    margin:0 0 10px 0; font-size:12px; text-transform:uppercase; letter-spacing:1px;
+    color:var(--holo); border-bottom:1px solid var(--border); padding-bottom:6px;
+  }
+  .kpi { font-size:26px; font-weight:300; font-family:var(--mono); color:var(--text); }
+  .kpi-label { font-size:11px; text-transform:uppercase; letter-spacing:0.8px; color:var(--muted); margin-top:4px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .col { flex:1; min-width:180px; }
+  label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:0.7px; color:var(--muted); margin-bottom:4px; }
+  input, select, textarea {
+    width:100%; background:#0c0c0c; color:var(--text); border:1px solid #333;
+    border-bottom:2px solid #444; padding:8px 10px; font-family:var(--mono); font-size:13px;
+    outline:none;
+  }
+  input:focus, select:focus, textarea:focus { border-bottom-color:var(--holo); }
+  button.btn {
+    background:var(--surface2); color:var(--text); border:1px solid #3a3a3a;
+    padding:8px 14px; cursor:pointer; font-size:12px; font-weight:600;
+    letter-spacing:0.5px; text-transform:uppercase;
+  }
+  button.btn:hover { border-color:var(--holo); color:var(--holo); }
+  button.btn.primary { background:var(--holo); color:#000; border-color:var(--holo); }
+  button.btn.primary:hover { background:#52c7f2; color:#000; }
+  button.btn.danger { border-color:#5a2222; color:var(--red); }
+  button.btn.danger:hover { background:#2a1111; border-color:var(--red); }
+  button.btn.sm { padding:4px 8px; font-size:11px; }
+  table { width:100%; border-collapse:collapse; font-family:var(--mono); font-size:12px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:middle; }
+  th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:0.6px; font-weight:600; }
+  tr:hover td { background:#181818; }
+  .pill {
+    display:inline-block; padding:2px 7px; font-size:11px; font-family:var(--mono);
+    border:1px solid var(--border); background:#101010;
+  }
+  .pill.ok { color:var(--green); border-color:rgba(153,204,0,0.4); }
+  .pill.err { color:var(--red); border-color:rgba(255,68,68,0.45); }
+  .pill.holo { color:var(--holo); border-color:rgba(51,181,229,0.45); }
+  .pill.warn { color:var(--amber); border-color:rgba(255,187,51,0.45); }
+  pre.code {
+    background:#090909; border:1px solid var(--border); padding:10px 12px;
+    font-family:var(--mono); font-size:12px; overflow:auto; max-height:320px; margin:6px 0 0 0;
+    color:#cbe8f5;
+  }
+  .oauth-box {
+    border:1px solid var(--holo); background:var(--holo-dim); padding:12px; margin-top:10px; display:none;
+  }
+  .toast {
+    position:fixed; bottom:18px; right:18px; background:#141414; border:1px solid var(--holo);
+    color:var(--text); padding:10px 16px; font-family:var(--mono); font-size:12px;
+    display:none; z-index:100; box-shadow:0 4px 18px rgba(0,0,0,0.6);
+  }
+  .log-row { cursor:pointer; }
+  .modal-bg {
+    position:fixed; inset:0; background:rgba(0,0,0,0.78); display:none;
+    align-items:center; justify-content:center; z-index:50; padding:18px;
+  }
+  .modal {
+    background:var(--surface); border:1px solid var(--holo); width:100%; max-width:860px;
+    max-height:88vh; overflow:auto; padding:16px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="dot"></div>
+    ROUTE-RS
+    <span class="sub" id="hdrMeta">v0.1.0</span>
+  </div>
+  <div class="row">
+    <span class="pill ok" id="liveBadge">LIVE</span>
+    <button class="btn sm" onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<nav>
+  <button class="active" data-tab="overview">Overview</button>
+  <button data-tab="providers">Providers &amp; OAuth</button>
+  <button data-tab="routes">Fallback Routes</button>
+  <button data-tab="local">Local llama.cpp</button>
+  <button data-tab="logs">Live Logs &amp; Test</button>
+</nav>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="tab-overview" class="tab active">
+    <div class="grid">
+      <div class="card"><div class="kpi" id="kpiReqs">0</div><div class="kpi-label">Total Requests</div></div>
+      <div class="card"><div class="kpi" id="kpiRate">100%</div><div class="kpi-label">Success Rate</div></div>
+      <div class="card"><div class="kpi" id="kpiLat">0 ms</div><div class="kpi-label">Avg Latency</div></div>
+      <div class="card"><div class="kpi" id="kpiTok">0</div><div class="kpi-label">Total Tokens (In + Out)</div></div>
+    </div>
+
+    <div class="card">
+      <h3>Gateway Endpoints &amp; Client Setup</h3>
+      <pre class="code" id="clientSnippets">Loading...</pre>
+    </div>
+
+    <div class="card">
+      <h3>Usage by Provider</h3>
+      <table>
+        <thead><tr><th>Provider</th><th>Requests</th><th>Errors</th><th>Input Tokens</th><th>Output Tokens</th><th>Avg Latency</th></tr></thead>
+        <tbody id="provStatsBody"><tr><td colspan="6" style="color:var(--muted)">No traffic recorded yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- PROVIDERS & OAUTH -->
+  <section id="tab-providers" class="tab">
+    <div class="card">
+      <h3>OAuth Subscription Login (PKCE)</h3>
+      <div class="row" style="margin-bottom:10px">
+        <div class="col"><label>Optional Account Label</label><input id="oauthLabel" placeholder="e.g. Personal Claude / Work Codex"></div>
+        <div class="col"><label>Optional Proxy URL (HTTP/SOCKS5)</label><input id="oauthProxy" placeholder="socks5h://127.0.0.1:1080"></div>
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="startOAuth('claude')">Login Claude (OAuth)</button>
+        <button class="btn primary" onclick="startOAuth('codex')">Login Codex / ChatGPT (OAuth)</button>
+        <button class="btn primary" onclick="startOAuth('antigravity')">Login Antigravity / Google (OAuth)</button>
+      </div>
+      <div id="oauthBox" class="oauth-box">
+        <div id="oauthHint" style="margin-bottom:8px;font-size:12px"></div>
+        <div class="row">
+          <div class="col"><input id="oauthCodeInput" placeholder="Paste callback URL or code#state here..."></div>
+          <button class="btn primary" onclick="completeOAuth()">Complete Login</button>
+          <button class="btn" onclick="openOAuthUrl()">Re-open Login Tab</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Add API Key / Setup Token / Custom Endpoint</h3>
+      <div class="row">
+        <div class="col">
+          <label>Provider</label>
+          <select id="addProvider">
+            <option value="openrouter">OpenRouter (API Key)</option>
+            <option value="command-code">Command Code (API Key)</option>
+            <option value="opencode-go">OpenCode Go (API Key)</option>
+            <option value="claude">Claude (API Key or claude setup-token)</option>
+            <option value="codex">Codex (Bearer Token)</option>
+            <option value="antigravity">Antigravity (Bearer Token)</option>
+            <option value="local-llm">llama.cpp / Local LLM</option>
+          </select>
+        </div>
+        <div class="col"><label>Label</label><input id="addLabel" placeholder="e.g. Main Key"></div>
+        <div class="col"><label>Priority (lower = first)</label><input id="addPriority" type="number" value="100"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="col"><label>API Key / Token</label><input id="addToken" type="password" placeholder="sk-... (optional for local-llm)"></div>
+        <div class="col"><label>Custom Base URL (optional)</label><input id="addBaseUrl" placeholder="Leave blank for default"></div>
+        <div class="col"><label>Upstream Proxy URL (optional)</label><input id="addProxyUrl" placeholder="http://... or socks5h://..."></div>
+      </div>
+      <div style="margin-top:12px"><button class="btn primary" onclick="addAccount()">Save Account</button></div>
+    </div>
+
+    <div class="card">
+      <h3>Configured Accounts</h3>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Provider</th><th>Label</th><th>Auth</th><th>Token</th><th>Proxy</th><th>Prio</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="accountsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- FALLBACK ROUTES -->
+  <section id="tab-routes" class="tab">
+    <div class="card">
+      <h3>Create / Update Fallback Route Alias</h3>
+      <div class="row">
+        <div class="col" style="max-width:260px"><label>Alias Name (client model)</label><input id="routeAlias" placeholder="e.g. smart"></div>
+        <div class="col"><label>Ordered Targets (comma or newline separated: provider/model)</label>
+          <input id="routeTargets" placeholder="claude/claude-sonnet-4-6, antigravity/claude-sonnet-4-6, openrouter/anthropic/claude-sonnet-4, local-llm/local">
+        </div>
+        <div style="padding-top:18px"><button class="btn primary" onclick="saveRoute()">Save Route</button></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Active Fallback Routes</h3>
+      <table>
+        <thead><tr><th>Alias</th><th>Fallback Chain (tried in order)</th><th>Actions</th></tr></thead>
+        <tbody id="routesBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- LOCAL LLAMA.CPP -->
+  <section id="tab-local" class="tab">
+    <div class="card">
+      <h3>llama.cpp / Ollama / LM Studio Backend</h3>
+      <div class="row" style="margin-bottom:12px">
+        <span class="pill" id="localReachPill">Checking...</span>
+        <span class="pill" id="localProcPill">Managed: stopped</span>
+        <span style="color:var(--muted);font-family:var(--mono);font-size:12px" id="localModelsList"></span>
+      </div>
+      <div class="row">
+        <div class="col"><label>OpenAI-Compat Base URL</label><input id="locBaseUrl" placeholder="http://127.0.0.1:8080/v1"></div>
+        <div class="col"><label>Optional API Key</label><input id="locApiKey" type="password" placeholder="Optional"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="col"><label>llama-server Binary Path</label><input id="locBin" placeholder="llama-server"></div>
+        <div class="col"><label>.gguf Model File Path (for managed start)</label><input id="locModel" placeholder="C:\models\qwen2.5-coder-7b-q4_k_m.gguf"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="col"><label>Bind Host</label><input id="locHost" value="127.0.0.1"></div>
+        <div class="col"><label>Port</label><input id="locPort" type="number" value="8080"></div>
+        <div class="col"><label>Context Size (-c)</label><input id="locCtx" type="number" value="8192"></div>
+        <div class="col"><label>GPU Layers (-ngl)</label><input id="locNgl" type="number" value="-1"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="col"><label>Extra llama-server Args</label><input id="locExtra" placeholder="--flash-attn --parallel 2"></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" onclick="saveLocalCfg()">Save Config</button>
+        <button class="btn" onclick="startLocal()">Start Managed llama-server</button>
+        <button class="btn danger" onclick="stopLocal()">Stop Managed</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- LIVE LOGS & QUICK CHAT TEST -->
+  <section id="tab-logs" class="tab">
+    <div class="card">
+      <h3>Quick Inference Test</h3>
+      <div class="row">
+        <div class="col" style="max-width:300px"><label>Model / Alias</label><input id="testModel" value="local-llm/local"></div>
+        <div class="col"><label>Prompt</label><input id="testPrompt" value="Say hello in 5 words."></div>
+        <div style="padding-top:18px"><button class="btn primary" onclick="runQuickTest()">Send</button></div>
+      </div>
+      <pre class="code" id="testOutput" style="display:none"></pre>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="border:none;margin:0;padding:0">Live Request Logs (click row to inspect payload)</h3>
+        <div class="row">
+          <select id="logFilter" onchange="loadLogs()" style="width:160px;padding:4px 8px">
+            <option value="">All Providers</option>
+            <option value="claude">claude</option>
+            <option value="codex">codex</option>
+            <option value="antigravity">antigravity</option>
+            <option value="command-code">command-code</option>
+            <option value="opencode-go">opencode-go</option>
+            <option value="openrouter">openrouter</option>
+            <option value="local-llm">local-llm</option>
+          </select>
+          <button class="btn sm danger" onclick="clearLogs()">Clear</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Time</th><th>Endpoint</th><th>Model &rarr; Resolved</th><th>Provider</th><th>Status</th><th>TTFT / Total</th><th>Tokens</th></tr></thead>
+          <tbody id="logsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="modal-bg" id="logModal" onclick="if(event.target===this)this.style.display='none'">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <strong style="color:var(--holo);font-family:var(--mono)" id="modalTitle">Log Detail</strong>
+      <button class="btn sm" onclick="document.getElementById('logModal').style.display='none'">Close</button>
+    </div>
+    <label>Metadata</label>
+    <pre class="code" id="modalMeta"></pre>
+    <label style="margin-top:10px">Request Payload</label>
+    <pre class="code" id="modalReq"></pre>
+    <label style="margin-top:10px">Response Payload</label>
+    <pre class="code" id="modalResp"></pre>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let currentOAuth = null;
+let logsCache = [];
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (!res.ok) throw new Error(data.error?.message || data.error || text || ('HTTP ' + res.status));
+  return data;
+}
+
+document.querySelectorAll('nav button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  };
+});
+
+async function loadInfoAndStats() {
+  const [info, stats] = await Promise.all([api('/api/info'), api('/api/stats')]);
+  document.getElementById('hdrMeta').textContent = `v${info.version} • ${info.platform}`;
+  const base = info.base_url;
+  document.getElementById('clientSnippets').textContent =
+`# OpenAI SDK / Cursor / Cline / OpenCode
+OPENAI_BASE_URL=${base}/v1
+OPENAI_API_KEY=route-rs
+
+# Claude Code
+ANTHROPIC_BASE_URL=${base}
+ANTHROPIC_AUTH_TOKEN=route-rs
+
+# Model prefix format: <provider>/<model>
+#   claude/claude-sonnet-4-6  |  codex/gpt-5.4  |  antigravity/gemini-3-flash
+#   command-code/gpt-5.4      |  opencode-go/glm-5.3  |  openrouter/openai/gpt-4.1
+#   local-llm/local           |  or any alias defined in Fallback Routes`;
+
+  document.getElementById('kpiReqs').textContent = stats.total_requests;
+  const rate = stats.total_requests > 0 ? Math.round((stats.success_requests / stats.total_requests) * 100) : 100;
+  document.getElementById('kpiRate').textContent = rate + '%';
+  document.getElementById('kpiLat').textContent = stats.avg_latency_ms + ' ms';
+  document.getElementById('kpiTok').textContent = (stats.total_input_tokens + stats.total_output_tokens).toLocaleString();
+
+  const tb = document.getElementById('provStatsBody');
+  if (!stats.by_provider.length) {
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No traffic recorded yet.</td></tr>';
+  } else {
+    tb.innerHTML = stats.by_provider.map(p =>
+      `<tr><td><span class="pill holo">${esc(p.provider)}</span></td><td>${p.requests}</td><td>${p.errors}</td><td>${p.input_tokens.toLocaleString()}</td><td>${p.output_tokens.toLocaleString()}</td><td>${p.avg_latency_ms} ms</td></tr>`
+    ).join('');
+  }
+}
+
+async function loadAccounts() {
+  const list = await api('/api/accounts');
+  const now = Math.floor(Date.now() / 1000);
+  const tb = document.getElementById('accountsBody');
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">No accounts added yet. Use OAuth Login or Add API Key above.</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(a => {
+    const cooling = a.cooldown_until > now;
+    const statusPill = !a.enabled
+      ? '<span class="pill warn">DISABLED</span>'
+      : cooling
+        ? `<span class="pill err">COOLDOWN ${a.cooldown_until - now}s</span>`
+        : '<span class="pill ok">READY</span>';
+    return `<tr>
+      <td><span class="pill holo">${esc(a.provider)}</span></td>
+      <td>${esc(a.label)}${a.email ? `<div style="color:var(--muted);font-size:11px">${esc(a.email)}</div>` : ''}</td>
+      <td>${esc(a.auth_type)}</td>
+      <td>${esc(a.token_preview)}</td>
+      <td>${esc(a.proxy_url || 'direct')}</td>
+      <td>${a.priority}</td>
+      <td>${statusPill}${a.last_error ? `<div style="color:var(--red);font-size:10px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.last_error)}">${esc(a.last_error)}</div>` : ''}</td>
+      <td class="row">
+        <button class="btn sm" onclick="testAccount('${a.id}')">Test</button>
+        <button class="btn sm" onclick="toggleAccount('${a.id}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
+        ${cooling ? `<button class="btn sm" onclick="clearCd('${a.id}')">Unblock</button>` : ''}
+        <button class="btn sm danger" onclick="delAccount('${a.id}')">Del</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function startOAuth(provider) {
+  try {
+    const label = document.getElementById('oauthLabel').value;
+    const proxy_url = document.getElementById('oauthProxy').value;
+    currentOAuth = await api('/api/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify({ provider, label, proxy_url })
+    });
+    const box = document.getElementById('oauthBox');
+    box.style.display = 'block';
+    document.getElementById('oauthHint').innerHTML =
+      provider === 'claude'
+        ? `<b>Claude OAuth started.</b> Sign in on the opened page, copy the <code>code#state</code> shown on screen, and paste it below.`
+        : `<b>${esc(provider)} OAuth started</b> (loopback: ${currentOAuth.loopback_listening ? 'listening' : 'manual'}). If running locally it will complete automatically; on a remote server, paste the final redirect URL below.`;
+    window.open(currentOAuth.auth_url, '_blank');
+  } catch (e) { toast('OAuth error: ' + e.message); }
+}
+
+function openOAuthUrl() {
+  if (currentOAuth?.auth_url) window.open(currentOAuth.auth_url, '_blank');
+}
+
+async function completeOAuth() {
+  if (!currentOAuth) return;
+  const code = document.getElementById('oauthCodeInput').value.trim();
+  if (!code) return toast('Paste the code or callback URL first');
+  try {
+    const acct = await api('/api/oauth/complete', {
+      method: 'POST',
+      body: JSON.stringify({ state: currentOAuth.state, code })
+    });
+    document.getElementById('oauthBox').style.display = 'none';
+    document.getElementById('oauthCodeInput').value = '';
+    currentOAuth = null;
+    toast('Connected ' + acct.provider + ': ' + acct.label);
+    loadAccounts();
+  } catch (e) { toast('Exchange failed: ' + e.message); }
+}
+
+async function addAccount() {
+  try {
+    await api('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: document.getElementById('addProvider').value,
+        label: document.getElementById('addLabel').value,
+        access_token: document.getElementById('addToken').value,
+        base_url: document.getElementById('addBaseUrl').value,
+        proxy_url: document.getElementById('addProxyUrl').value,
+        priority: parseInt(document.getElementById('addPriority').value || '100', 10)
+      })
+    });
+    document.getElementById('addToken').value = '';
+    toast('Account saved');
+    loadAccounts();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function testAccount(id) {
+  toast('Testing account...');
+  try {
+    const r = await api('/api/accounts/' + id + '/test', { method: 'POST' });
+    toast(r.ok ? `OK (HTTP ${r.status})` : `Failed (HTTP ${r.status}): ${r.detail}`);
+  } catch (e) { toast('Test error: ' + e.message); }
+}
+async function toggleAccount(id, enabled) {
+  await api('/api/accounts/' + id, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+  loadAccounts();
+}
+async function clearCd(id) {
+  await api('/api/accounts/' + id + '/clear-cooldown', { method: 'POST' });
+  loadAccounts();
+}
+async function delAccount(id) {
+  await api('/api/accounts/' + id, { method: 'DELETE' });
+  toast('Account removed');
+  loadAccounts();
+}
+
+async function loadRoutes() {
+  const routes = await api('/api/routes');
+  const tb = document.getElementById('routesBody');
+  if (!routes.length) {
+    tb.innerHTML = '<tr><td colspan="3" style="color:var(--muted)">No fallback routes yet.</td></tr>';
+    return;
+  }
+  tb.innerHTML = routes.map(r => `<tr>
+    <td><span class="pill holo">${esc(r.alias)}</span></td>
+    <td>${r.targets.map(t => `<span class="pill">${esc(t)}</span>`).join(' &rarr; ')}</td>
+    <td><button class="btn sm danger" onclick="delRoute('${encodeURIComponent(r.alias)}')">Del</button></td>
+  </tr>`).join('');
+}
+
+async function saveRoute() {
+  try {
+    const alias = document.getElementById('routeAlias').value.trim();
+    const targets = document.getElementById('routeTargets').value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+    await api('/api/routes', { method: 'POST', body: JSON.stringify({ alias, targets }) });
+    toast('Route saved: ' + alias);
+    loadRoutes();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function delRoute(alias) {
+  await api('/api/routes/' + alias, { method: 'DELETE' });
+  loadRoutes();
+}
+
+async function loadLocal() {
+  const st = await api('/api/local-llm');
+  const c = st.config;
+  document.getElementById('locBaseUrl').value = c.base_url || '';
+  document.getElementById('locApiKey').value = c.api_key || '';
+  document.getElementById('locBin').value = c.binary_path || 'llama-server';
+  document.getElementById('locModel').value = c.model_path || '';
+  document.getElementById('locHost').value = c.host || '127.0.0.1';
+  document.getElementById('locPort').value = c.port || 8080;
+  document.getElementById('locCtx').value = c.ctx_size || 8192;
+  document.getElementById('locNgl').value = c.gpu_layers ?? -1;
+  document.getElementById('locExtra').value = c.extra_args || '';
+
+  const rp = document.getElementById('localReachPill');
+  rp.className = 'pill ' + (st.reachable ? 'ok' : 'warn');
+  rp.textContent = st.reachable ? 'REACHABLE' : 'OFFLINE';
+
+  const pp = document.getElementById('localProcPill');
+  pp.className = 'pill ' + (st.managed_running ? 'holo' : '');
+  pp.textContent = st.managed_running ? `MANAGED PID ${st.managed_pid}` : 'MANAGED: STOPPED';
+
+  document.getElementById('localModelsList').textContent = st.discovered_models.length
+    ? 'Models: ' + st.discovered_models.join(', ')
+    : (st.last_error || '');
+}
+
+async function saveLocalCfg() {
+  try {
+    await api('/api/local-llm', {
+      method: 'POST',
+      body: JSON.stringify({
+        base_url: document.getElementById('locBaseUrl').value.trim(),
+        api_key: document.getElementById('locApiKey').value.trim(),
+        binary_path: document.getElementById('locBin').value.trim(),
+        model_path: document.getElementById('locModel').value.trim(),
+        host: document.getElementById('locHost').value.trim(),
+        port: parseInt(document.getElementById('locPort').value || '8080', 10),
+        ctx_size: parseInt(document.getElementById('locCtx').value || '8192', 10),
+        gpu_layers: parseInt(document.getElementById('locNgl').value || '-1', 10),
+        extra_args: document.getElementById('locExtra').value.trim(),
+        auto_start: false
+      })
+    });
+    toast('Local LLM config saved');
+    loadLocal();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function startLocal() {
+  try {
+    await saveLocalCfg();
+    const r = await api('/api/local-llm/start', { method: 'POST' });
+    toast('Started llama-server (PID ' + r.pid + ')');
+    setTimeout(loadLocal, 1500);
+  } catch (e) { toast('Start failed: ' + e.message); }
+}
+async function stopLocal() {
+  await api('/api/local-llm/stop', { method: 'POST' });
+  toast('Stopped managed llama-server');
+  loadLocal();
+}
+
+function renderLogs() {
+  const tb = document.getElementById('logsBody');
+  if (!logsCache.length) {
+    tb.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">No requests logged yet.</td></tr>';
+    return;
+  }
+  tb.innerHTML = logsCache.map(l => {
+    const t = new Date(l.ts).toLocaleTimeString();
+    const ok = l.status >= 200 && l.status < 300;
+    return `<tr class="log-row" onclick="inspectLog('${l.id}')">
+      <td>${t}</td>
+      <td>${esc(l.endpoint)}</td>
+      <td>${esc(l.requested_model)} &rarr; <b>${esc(l.resolved_model)}</b></td>
+      <td><span class="pill holo">${esc(l.provider)}</span></td>
+      <td><span class="pill ${ok ? 'ok' : 'err'}">${l.status}</span></td>
+      <td>${l.ttft_ms != null ? l.ttft_ms + ' / ' : ''}${l.latency_ms} ms</td>
+      <td>${l.input_tokens} / ${l.output_tokens}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadLogs() {
+  const f = document.getElementById('logFilter').value;
+  logsCache = await api('/api/logs?limit=100' + (f ? '&provider=' + encodeURIComponent(f) : ''));
+  renderLogs();
+}
+
+async function clearLogs() {
+  await api('/api/logs', { method: 'DELETE' });
+  logsCache = [];
+  renderLogs();
+  loadInfoAndStats();
+}
+
+async function inspectLog(id) {
+  const l = await api('/api/logs/' + id);
+  document.getElementById('modalTitle').textContent = `${l.endpoint} • ${l.provider}/${l.resolved_model} • HTTP ${l.status}`;
+  document.getElementById('modalMeta').textContent = JSON.stringify({
+    id: l.id, ts: new Date(l.ts).toISOString(), account: l.account_label,
+    proxy: l.proxy_used || 'direct', stream: l.stream,
+    latency_ms: l.latency_ms, ttft_ms: l.ttft_ms,
+    tokens: { input: l.input_tokens, output: l.output_tokens }, error: l.error
+  }, null, 2);
+  document.getElementById('modalReq').textContent = prettyJson(l.request_body);
+  document.getElementById('modalResp').textContent = prettyJson(l.response_body);
+  document.getElementById('logModal').style.display = 'flex';
+}
+
+async function runQuickTest() {
+  const out = document.getElementById('testOutput');
+  out.style.display = 'block';
+  out.textContent = 'Sending request...';
+  try {
+    const res = await api('/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: document.getElementById('testModel').value.trim(),
+        messages: [{ role: 'user', content: document.getElementById('testPrompt').value }],
+        stream: false
+      })
+    });
+    out.textContent = JSON.stringify(res, null, 2);
+  } catch (e) {
+    out.textContent = 'ERROR: ' + e.message;
+  }
+}
+
+function prettyJson(s) {
+  if (!s) return '(not recorded)';
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; }
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function connectLogStream() {
+  const es = new EventSource('/api/logs/stream');
+  es.addEventListener('log', ev => {
+    try {
+      const entry = JSON.parse(ev.data);
+      const filter = document.getElementById('logFilter').value;
+      if (!filter || entry.provider === filter) {
+        logsCache.unshift(entry);
+        if (logsCache.length > 150) logsCache.pop();
+        renderLogs();
+      }
+      loadInfoAndStats();
+    } catch {}
+  });
+  es.onerror = () => { document.getElementById('liveBadge').className = 'pill warn'; };
+  es.onopen = () => { document.getElementById('liveBadge').className = 'pill ok'; };
+}
+
+window.addEventListener('message', ev => {
+  if (ev.data?.type === 'oauth_done') { toast('OAuth connected!'); loadAccounts(); }
+});
+
+function refreshAll() {
+  loadInfoAndStats().catch(()=>{});
+  loadAccounts().catch(()=>{});
+  loadRoutes().catch(()=>{});
+  loadLocal().catch(()=>{});
+  loadLogs().catch(()=>{});
+}
+
+refreshAll();
+connectLogStream();
+</script>
+</body>
+</html>

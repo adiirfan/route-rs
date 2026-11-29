@@ -1,0 +1,91 @@
+mod config;
+mod db;
+mod logging;
+mod models;
+mod oauth;
+mod providers;
+mod proxy;
+mod server;
+mod translator;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::Utc;
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::AppConfig;
+use crate::db::Db;
+use crate::logging::LogHub;
+use crate::oauth::OAuthManager;
+use crate::providers::local_llm::LocalLlmManager;
+use crate::proxy::ProxyPool;
+use crate::server::{AppState, build_router};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("route_rs=info")),
+        )
+        .init();
+
+    let config = AppConfig::from_env_and_args();
+    let db = Arc::new(Db::open(&config.data_dir.join("route.db"))?);
+    let logs = Arc::new(LogHub::new(Arc::clone(&db), &config.data_dir, config.log_payloads));
+    let proxies = Arc::new(ProxyPool::new(config.default_proxy_url.clone()));
+    let oauth = Arc::new(OAuthManager::new(Arc::clone(&db), Arc::clone(&proxies)));
+    let local_llm = Arc::new(LocalLlmManager::new(Arc::clone(&db), Arc::clone(&proxies)));
+
+    if local_llm.config().auto_start {
+        if let Err(e) = local_llm.start_managed() {
+            tracing::warn!("local llama-server auto_start failed: {e}");
+        }
+    }
+
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&bind_addr).await?;
+    let actual_addr: SocketAddr = listener.local_addr()?;
+
+    println!(
+        "\n====================================================\n\
+         route-rs v{} — Dark Holo AI Gateway\n\
+         ----------------------------------------------------\n\
+         Web UI    : http://{}/\n\
+         OpenAI    : http://{}/v1/chat/completions\n\
+         Claude    : http://{}/v1/messages\n\
+         Responses : http://{}/v1/responses\n\
+         Data Dir  : {}\n\
+         ====================================================\n",
+        env!("CARGO_PKG_VERSION"),
+        actual_addr,
+        actual_addr,
+        actual_addr,
+        actual_addr,
+        config.data_dir.display()
+    );
+
+    let state = AppState {
+        config,
+        db,
+        logs,
+        proxies,
+        oauth,
+        local_llm: Arc::clone(&local_llm),
+        started_at: Utc::now().timestamp(),
+    };
+
+    let app = build_router(state);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down route-rs...");
+            local_llm.stop_managed();
+        })
+        .await?;
+
+    Ok(())
+}
