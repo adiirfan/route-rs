@@ -22,6 +22,8 @@ use crate::translator::{
 
 const CODEX_CLIENT_VERSION: &str = "1.0.0";
 const CODEX_USER_AGENT: &str = "codex_cli_rs/1.0.0 (Linux; x86_64)";
+const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.100 (external, cli)";
+const ANTIGRAVITY_IDE_UA: &str = "antigravity/ide/2.24.0 darwin/arm64";
 
 pub struct UpstreamDispatch {
     pub response: Response,
@@ -73,7 +75,7 @@ pub async fn dispatch_to_provider(
                         "Anthropic-Beta",
                         "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
                     )
-                    .header("User-Agent", "claude-cli/2.1.70 (external, cli)")
+                    .header("User-Agent", CLAUDE_CLI_USER_AGENT)
                     .header("X-App", "cli")
                     .header("Anthropic-Dangerous-Direct-Browser-Access", "true");
             } else {
@@ -140,7 +142,7 @@ pub async fn dispatch_to_provider(
                 .get("projectId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let ua = "antigravity/ide/1.4.4 darwin/arm64";
+            let ua = ANTIGRAVITY_IDE_UA;
             let body = to_antigravity_envelope(req, model, project_id, ua);
             let response = client
                 .post(&url)
@@ -470,6 +472,7 @@ pub async fn probe_account(
                 .post("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .header("User-Agent", antigravity_ide_node_ua())
+                .header("X-Goog-Api-Client", "gl-node/22.21.1")
                 .json(&json!({}))
                 .send()
                 .await?
@@ -523,7 +526,7 @@ pub async fn fetch_provider_models(
         ProviderId::Claude => {
             let acct = account.ok_or_else(|| anyhow!("No enabled Claude account configured"))?;
             let is_oauth = acct.auth_type == "oauth" || acct.access_token.starts_with("sk-ant-oat");
-            let url = acct
+            let mut url = acct
                 .base_url
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
@@ -538,14 +541,20 @@ pub async fn fetch_provider_models(
                     }
                 })
                 .unwrap_or_else(|| "https://api.anthropic.com/v1/models".into());
+            if !url.contains("limit=") {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                url.push_str(&format!("{sep}limit=1000"));
+            }
             let mut rb = client
                 .get(&url)
                 .header("Anthropic-Version", "2023-06-01");
             if is_oauth {
                 rb = rb
                     .header("Authorization", format!("Bearer {}", acct.access_token))
-                    .header("Anthropic-Beta", "oauth-2025-04-20")
-                    .header("User-Agent", "claude-cli/2.1.70 (external, cli)");
+                    .header("Anthropic-Beta", "claude-code-20250219,oauth-2025-04-20")
+                    .header("User-Agent", CLAUDE_CLI_USER_AGENT)
+                    .header("X-App", "cli")
+                    .header("Anthropic-Dangerous-Direct-Browser-Access", "true");
             } else {
                 rb = rb.header("x-api-key", &acct.access_token);
             }
@@ -592,7 +601,7 @@ pub async fn fetch_provider_models(
 
         ProviderId::Antigravity => {
             let acct = account.ok_or_else(|| anyhow!("No enabled Antigravity account configured"))?;
-            let base = acct
+            let primary_base = acct
                 .base_url
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
@@ -608,14 +617,40 @@ pub async fn fetch_provider_models(
             } else {
                 json!({ "project": project_id })
             };
-            client
-                .post(format!("{base}/v1internal:fetchAvailableModels"))
+            let first = client
+                .post(format!("{primary_base}/v1internal:fetchAvailableModels"))
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .header("User-Agent", antigravity_ide_node_ua())
+                .header("X-Goog-Api-Client", "gl-node/22.21.1")
                 .json(&body)
                 .send()
                 .await
-                .context("antigravity fetch models")?
+                .context("antigravity fetch models")?;
+            if first.status().is_success() {
+                let txt = first.text().await.unwrap_or_default();
+                let parsed = serde_json::from_str::<Value>(&txt)
+                    .ok()
+                    .map(|v| parse_provider_models_json(provider, &v))
+                    .unwrap_or_default();
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+            // Fallback to production Cloud Code Assist endpoint if daily endpoint failed or returned empty.
+            let fallback_base = if primary_base.contains("daily-cloudcode-pa") {
+                "https://cloudcode-pa.googleapis.com"
+            } else {
+                "https://daily-cloudcode-pa.googleapis.com"
+            };
+            client
+                .post(format!("{fallback_base}/v1internal:fetchAvailableModels"))
+                .header("Authorization", format!("Bearer {}", acct.access_token))
+                .header("User-Agent", antigravity_ide_node_ua())
+                .header("X-Goog-Api-Client", "gl-node/22.21.1")
+                .json(&body)
+                .send()
+                .await
+                .context("antigravity fetch models fallback")?
         }
 
         ProviderId::CommandCode => {
@@ -626,35 +661,51 @@ pub async fn fetch_provider_models(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("https://api.commandcode.ai")
                 .trim_end_matches('/');
-            client
+            let first = client
                 .get(format!("{base}/provider/v1/models"))
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .send()
                 .await
-                .context("command-code fetch models")?
+                .context("command-code fetch models")?;
+            if first.status().is_success() {
+                first
+            } else {
+                client
+                    .get(format!("{base}/v1/models"))
+                    .header("Authorization", format!("Bearer {}", acct.access_token))
+                    .send()
+                    .await
+                    .context("command-code fallback fetch models")?
+            }
         }
 
         ProviderId::OpencodeGo => {
-            let acct = account.ok_or_else(|| anyhow!("No enabled OpenCode Go account configured"))?;
-            let base = acct
-                .base_url
-                .as_deref()
+            let base = account
+                .and_then(|a| a.base_url.as_deref())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("https://opencode.ai/zen/go/v1")
                 .trim_end_matches('/');
-            let r = client
+            let mut rb = client
                 .get(format!("{base}/models"))
-                .header("Authorization", format!("Bearer {}", acct.access_token))
-                .send()
-                .await
-                .context("opencode-go fetch models")?;
+                .header("User-Agent", "opencode/1.18.31");
+            if let Some(acct) = account
+                && !acct.access_token.trim().is_empty()
+            {
+                rb = rb.header("Authorization", format!("Bearer {}", acct.access_token));
+            }
+            let r = rb.send().await.context("opencode-go fetch models")?;
             if r.status().is_success() {
                 r
             } else {
-                client
+                let mut fb = client
                     .get("https://opencode.ai/zen/v1/models")
-                    .header("Authorization", format!("Bearer {}", acct.access_token))
-                    .send()
+                    .header("User-Agent", "opencode/1.18.31");
+                if let Some(acct) = account
+                    && !acct.access_token.trim().is_empty()
+                {
+                    fb = fb.header("Authorization", format!("Bearer {}", acct.access_token));
+                }
+                fb.send()
                     .await
                     .context("opencode-go fallback fetch models")?
             }
@@ -752,6 +803,7 @@ fn parse_provider_models_json(provider: ProviderId, val: &Value) -> Vec<FetchedM
 
     // Case 1: Antigravity object map `{ "models": { "gemini-3-flash": { "displayName": ... } } }`
     if let Some(obj) = val.get("models").and_then(|m| m.as_object()) {
+        let mut hidden_seen = std::collections::HashSet::new();
         for (k, v) in obj {
             let id = v
                 .get("id")
@@ -767,9 +819,21 @@ fn parse_provider_models_json(provider: ProviderId, val: &Value) -> Vec<FetchedM
                 .get("contextWindow")
                 .or_else(|| v.get("context_window"))
                 .or_else(|| v.get("context_length"))
+                .or_else(|| v.get("maxInputTokens"))
+                .or_else(|| v.get("max_input_tokens"))
                 .or_else(|| v.get("maxTokens"))
                 .or_else(|| v.get("inputTokenLimit"))
                 .and_then(|x| x.as_u64());
+            let is_internal = v
+                .get("isInternal")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+                || id.starts_with("tab_")
+                || id.starts_with("chat_");
+            if provider == ProviderId::Antigravity && is_internal {
+                push_into(&mut hidden_fallback, &mut hidden_seen, id, name, ctx);
+                continue;
+            }
             push_into(&mut out, &mut seen, id, name, ctx);
         }
     }
@@ -802,6 +866,7 @@ fn parse_provider_models_json(provider: ProviderId, val: &Value) -> Vec<FetchedM
             let ctx = item
                 .get("context_window")
                 .or_else(|| item.get("context_length"))
+                .or_else(|| item.get("max_input_tokens"))
                 .or_else(|| item.get("input_token_limit"))
                 .or_else(|| item.get("max_context_length"))
                 .and_then(|x| x.as_u64());
@@ -897,13 +962,24 @@ mod tests {
 
         let agy_val = json!({
             "models": {
-                "gemini-3-flash": { "displayName": "Gemini 3 Flash", "maxTokens": 1000000 }
+                "gemini-3-flash": { "displayName": "Gemini 3 Flash", "maxTokens": 1000000, "isInternal": false },
+                "tab_autocomplete_v2": { "displayName": "Tab Autocomplete", "isInternal": true },
+                "chat_internal_router": { "displayName": "Internal Router" }
             }
         });
         let a = parse_provider_models_json(ProviderId::Antigravity, &agy_val);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].id, "gemini-3-flash");
         assert_eq!(a[0].name, "Gemini 3 Flash");
+
+        let claude_val = json!({
+            "data": [
+                { "id": "claude-opus-4-7", "display_name": "Claude Opus 4.7", "max_input_tokens": 1000000 }
+            ]
+        });
+        let cl = parse_provider_models_json(ProviderId::Claude, &claude_val);
+        assert_eq!(cl.len(), 1);
+        assert_eq!(cl[0].context_length, Some(1_000_000));
 
         let oa_val = json!({
             "data": [

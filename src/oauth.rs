@@ -265,7 +265,7 @@ impl OAuthManager {
             .get("https://api.anthropic.com/api/claude_cli/bootstrap")
             .header("Authorization", format!("Bearer {access_token}"))
             .header("Accept", "application/json")
-            .header("User-Agent", "claude-cli/2.1.70 (external, cli)")
+            .header("User-Agent", "claude-cli/2.1.100 (external, cli)")
             .header("anthropic-beta", "oauth-2025-04-20")
             .send()
             .await
@@ -694,7 +694,7 @@ async fn discover_antigravity_project(client: &reqwest::Client, access_token: &s
 }
 
 pub fn antigravity_ide_node_ua() -> &'static str {
-    "antigravity/1.4.4 darwin/arm64 google-api-nodejs-client/10.3.0"
+    "antigravity/2.24.0 darwin/arm64 google-api-nodejs-client/10.3.0"
 }
 
 fn parse_codex_id_token(id_token: &str) -> (Option<String>, Option<String>, Option<String>) {
