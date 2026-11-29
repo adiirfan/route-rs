@@ -110,9 +110,38 @@
     background:var(--surface); border:1px solid var(--holo); width:100%; max-width:860px;
     max-height:88vh; overflow:auto; padding:16px;
   }
+  .login-gate {
+    position:fixed; inset:0; background:var(--bg); display:none;
+    align-items:center; justify-content:center; z-index:200; padding:18px;
+  }
+  .login-card {
+    background:var(--surface); border:1px solid var(--border); border-top:3px solid var(--holo);
+    width:100%; max-width:380px; padding:22px 20px; box-shadow:0 8px 32px rgba(0,0,0,0.75);
+  }
 </style>
 </head>
 <body>
+<div class="login-gate" id="loginGate">
+  <div class="login-card">
+    <div class="brand" style="margin-bottom:6px;font-size:16px">
+      <div class="dot"></div>
+      ROUTE-RS // ADMIN LOGIN
+    </div>
+    <div style="color:var(--muted);font-size:12px;margin-bottom:16px">
+      Sign in to manage providers, API keys, models, and live logs.
+    </div>
+    <form onsubmit="submitLogin(event)">
+      <label>Admin Password / Token</label>
+      <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Enter admin password..." style="margin-bottom:12px">
+      <div id="loginError" style="color:var(--red);font-family:var(--mono);font-size:11px;margin-bottom:10px;display:none"></div>
+      <button type="submit" class="btn primary" id="loginSubmitBtn" style="width:100%;padding:10px">Sign In</button>
+    </form>
+    <div style="color:var(--muted);font-size:11px;margin-top:14px;line-height:1.45">
+      Initial password is printed in the server startup banner (or set via <code>--admin-token</code> / <code>ROUTE_ADMIN_TOKEN</code>). Use <code>--reset-admin-password</code> to regenerate.
+    </div>
+  </div>
+</div>
+
 <header>
   <div class="brand">
     <div class="dot"></div>
@@ -122,6 +151,7 @@
   <div class="row">
     <span class="pill ok" id="liveBadge">LIVE</span>
     <button class="btn sm" onclick="refreshAll()">Refresh</button>
+    <button class="btn sm danger" id="logoutBtn" style="display:none" onclick="doLogout()">Logout</button>
   </div>
 </header>
 
@@ -246,6 +276,24 @@
 
   <!-- GATEWAY API KEYS -->
   <section id="tab-keys" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="border:none;margin:0;padding:0">Web UI Admin Login</h3>
+        <span class="pill ok" id="webAuthPill">PROTECTED (SESSION COOKIE)</span>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:10px">
+        Protects the Dark Holo Web UI, all <code>/api/*</code> endpoints, and live SSE logs with salted password hashing &amp; HttpOnly session cookies.
+      </div>
+      <div class="row">
+        <div class="col"><label>New Admin Password</label><input id="newAdminPw" type="password" placeholder="Min 4 characters"></div>
+        <div class="col"><label>Confirm Password</label><input id="confirmAdminPw" type="password" placeholder="Repeat new password"></div>
+      </div>
+      <div class="row" style="margin-top:10px;gap:6px">
+        <button class="btn sm primary" onclick="changeAdminPassword()">Update Password</button>
+        <button class="btn sm danger" onclick="revokeAllSessions()">Logout All Devices</button>
+      </div>
+    </div>
+
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:8px">
         <h3 style="border:none;margin:0;padding:0">Inference Protection (/v1/*)</h3>
@@ -483,6 +531,8 @@ let keysCache = [];
 let revealedKeys = new Set();
 let modelsCache = [];
 let modelsSummary = { total: 0, enabled: 0, shown_in_inference: 0 };
+let logEventSource = null;
+let authState = { auth_required: false, authenticated: true };
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -514,14 +564,101 @@ function fallbackCopy(text, label) {
 async function api(path, opts = {}) {
   const { headers, ...rest } = opts;
   const res = await fetch(path, {
+    credentials: 'same-origin',
     ...rest,
     headers: { 'Content-Type': 'application/json', ...(headers || {}) }
   });
   const text = await res.text();
   let data = null;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (res.status === 401 && path.startsWith('/api/') && !path.startsWith('/api/auth/')) {
+    showLoginGate('Session expired — please sign in again.');
+  }
   if (!res.ok) throw new Error(data.error?.message || data.error || text || ('HTTP ' + res.status));
   return data;
+}
+
+function showLoginGate(errMsg = '') {
+  if (logEventSource) {
+    try { logEventSource.close(); } catch {}
+    logEventSource = null;
+  }
+  const gate = document.getElementById('loginGate');
+  const errEl = document.getElementById('loginError');
+  const outBtn = document.getElementById('logoutBtn');
+  if (outBtn) outBtn.style.display = 'none';
+  if (gate) gate.style.display = 'flex';
+  if (errEl) {
+    errEl.textContent = errMsg;
+    errEl.style.display = errMsg ? 'block' : 'none';
+  }
+  setTimeout(() => document.getElementById('loginPassword')?.focus(), 50);
+}
+
+function hideLoginGate() {
+  const gate = document.getElementById('loginGate');
+  const outBtn = document.getElementById('logoutBtn');
+  if (gate) gate.style.display = 'none';
+  if (outBtn) outBtn.style.display = authState.auth_required ? '' : 'none';
+}
+
+async function submitLogin(ev) {
+  ev.preventDefault();
+  const pw = document.getElementById('loginPassword').value;
+  const errEl = document.getElementById('loginError');
+  const btn = document.getElementById('loginSubmitBtn');
+  if (!pw.trim()) {
+    errEl.textContent = 'Enter your admin password.';
+    errEl.style.display = 'block';
+    return;
+  }
+  btn.textContent = 'Signing in...';
+  errEl.style.display = 'none';
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ password: pw }) });
+    document.getElementById('loginPassword').value = '';
+    authState.authenticated = true;
+    authState.auth_required = true;
+    hideLoginGate();
+    refreshAll();
+    connectLogStream();
+    toast('Signed in');
+  } catch (e) {
+    errEl.textContent = e.message || 'Invalid password';
+    errEl.style.display = 'block';
+  } finally {
+    btn.textContent = 'Sign In';
+  }
+}
+
+async function doLogout() {
+  try { await api('/api/auth/logout', { method: 'POST' }); } catch {}
+  authState.authenticated = false;
+  showLoginGate();
+}
+
+async function changeAdminPassword() {
+  const p1 = document.getElementById('newAdminPw').value.trim();
+  const p2 = document.getElementById('confirmAdminPw').value.trim();
+  if (p1.length < 4) return toast('Password must be at least 4 characters');
+  if (p1 !== p2) return toast('Passwords do not match');
+  try {
+    await api('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ new_password: p1, revoke_other_sessions: true })
+    });
+    document.getElementById('newAdminPw').value = '';
+    document.getElementById('confirmAdminPw').value = '';
+    toast('Admin password updated (other sessions logged out)');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function revokeAllSessions() {
+  try {
+    await api('/api/auth/revoke-sessions', { method: 'POST' });
+    authState.authenticated = false;
+    showLoginGate('All sessions revoked — sign in again.');
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 function switchTab(tabId) {
@@ -1275,7 +1412,11 @@ function esc(s) {
 }
 
 function connectLogStream() {
+  if (logEventSource) {
+    try { logEventSource.close(); } catch {}
+  }
   const es = new EventSource('/api/logs/stream');
+  logEventSource = es;
   es.addEventListener('log', ev => {
     try {
       const entry = JSON.parse(ev.data);
@@ -1306,11 +1447,25 @@ function refreshAll() {
   loadLogs().catch(()=>{});
 }
 
-if (location.hash && location.hash.length > 1) {
-  switchTab(location.hash.slice(1));
+async function bootApp() {
+  if (location.hash && location.hash.length > 1) {
+    switchTab(location.hash.slice(1));
+  }
+  try {
+    authState = await api('/api/auth/status');
+  } catch {
+    authState = { auth_required: false, authenticated: true };
+  }
+  if (authState.auth_required && !authState.authenticated) {
+    showLoginGate();
+    return;
+  }
+  hideLoginGate();
+  refreshAll();
+  connectLogStream();
 }
-refreshAll();
-connectLogStream();
+
+bootApp();
 </script>
 </body>
 </html>

@@ -35,6 +35,15 @@ async fn main() -> Result<()> {
     let config = AppConfig::from_env_and_args();
     let db = Arc::new(Db::open(&config.data_dir.join("route.db"))?);
     let default_key = db.ensure_default_gateway_key()?;
+    if config.reset_admin_password {
+        let _ = db.set_setting("admin_password_hash", "");
+        let _ = db.clear_all_admin_sessions();
+    }
+    let initial_admin_pw = if config.admin_token.is_none() {
+        db.ensure_initial_admin_password()?
+    } else {
+        None
+    };
     let logs = Arc::new(LogHub::new(Arc::clone(&db), &config.data_dir, config.log_payloads));
     let proxies = Arc::new(ProxyPool::new(config.default_proxy_url.clone()));
     let oauth = Arc::new(OAuthManager::new(Arc::clone(&db), Arc::clone(&proxies)));
@@ -58,11 +67,20 @@ async fn main() -> Result<()> {
         "OPEN (API key check disabled in Web UI)".to_string()
     };
 
+    let webui_auth_status = if config.admin_token.is_some() {
+        "PROTECTED (CLI --admin-token / ROUTE_ADMIN_TOKEN)".to_string()
+    } else if let Some(ref pw) = initial_admin_pw {
+        format!("PROTECTED (initial password: {pw})")
+    } else {
+        "PROTECTED (stored password — use --reset-admin-password to reset)".to_string()
+    };
+
     println!(
         "\n====================================================\n\
          route-rs v{} — Dark Holo AI Gateway\n\
          ----------------------------------------------------\n\
          Web UI    : http://{}/\n\
+         Web Login : {}\n\
          OpenAI    : http://{}/v1/chat/completions\n\
          Claude    : http://{}/v1/messages\n\
          Responses : http://{}/v1/responses\n\
@@ -71,6 +89,7 @@ async fn main() -> Result<()> {
          ====================================================\n",
         env!("CARGO_PKG_VERSION"),
         actual_addr,
+        webui_auth_status,
         actual_addr,
         actual_addr,
         actual_addr,

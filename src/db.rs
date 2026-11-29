@@ -9,6 +9,7 @@ use chrono::Utc;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,6 +314,12 @@ impl Db {
                 synced_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_synced_models_provider ON synced_models(provider);
+
+            CREATE TABLE IF NOT EXISTS admin_sessions (
+                token TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
             "#,
         )?;
         Ok(Self {
@@ -1096,6 +1103,155 @@ impl Db {
     pub fn set_last_model_sync(&self, ts: i64) -> Result<()> {
         self.set_setting("last_model_sync", &ts.to_string())
     }
+
+    // ------------------------------------------------------------------------
+    // Web UI Admin Password & Session Cookies
+    // ------------------------------------------------------------------------
+
+    pub fn has_admin_password(&self) -> bool {
+        self.get_setting("admin_password_hash")
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Ensure an initial admin password exists in SQLite when no CLI `--admin-token` is set.
+    /// Returns `Some(plaintext)` ONLY the very first time a password is generated so the startup
+    /// banner can display it once.
+    pub fn ensure_initial_admin_password(&self) -> Result<Option<String>> {
+        if self.has_admin_password() {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 10];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let mut pw = String::from("rr-adm-");
+        for b in buf {
+            use std::fmt::Write;
+            let _ = write!(&mut pw, "{b:02x}");
+        }
+        self.set_admin_password(&pw)?;
+        Ok(Some(pw))
+    }
+
+    pub fn set_admin_password(&self, plaintext: &str) -> Result<()> {
+        let trimmed = plaintext.trim();
+        anyhow::ensure!(trimmed.len() >= 4, "Admin password must be at least 4 characters");
+        let hash = hash_password(trimmed);
+        self.set_setting("admin_password_hash", &hash)
+    }
+
+    pub fn verify_admin_password(&self, candidate: &str) -> bool {
+        let Some(stored) = self.get_setting("admin_password_hash").ok().flatten() else {
+            return false;
+        };
+        verify_password_hash(candidate, &stored)
+    }
+
+    pub fn create_admin_session(&self, ttl_secs: i64) -> Result<String> {
+        let mut buf = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let mut tok = String::with_capacity(64);
+        for b in buf {
+            use std::fmt::Write;
+            let _ = write!(&mut tok, "{b:02x}");
+        }
+        let now = Utc::now().timestamp();
+        let exp = now + ttl_secs;
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?1", params![now]);
+        conn.execute(
+            "INSERT INTO admin_sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
+            params![tok, now, exp],
+        )?;
+        Ok(tok)
+    }
+
+    pub fn verify_admin_session(&self, token: &str) -> bool {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return false;
+        }
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        let exp: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM admin_sessions WHERE token = ?1",
+                params![tok],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        exp.is_some_and(|e| e > now)
+    }
+
+    pub fn delete_admin_session(&self, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM admin_sessions WHERE token = ?1", params![token])?;
+        Ok(())
+    }
+
+    pub fn clear_all_admin_sessions(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM admin_sessions", [])?;
+        Ok(())
+    }
+}
+
+fn hash_password(plaintext: &str) -> String {
+    let mut salt = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let digest = stretch_sha256(&salt, plaintext.as_bytes());
+    format!("v1${}${}", hex_encode(&salt), hex_encode(&digest))
+}
+
+fn verify_password_hash(candidate: &str, stored: &str) -> bool {
+    let mut parts = stored.split('$');
+    let Some("v1") = parts.next() else {
+        return false;
+    };
+    let (Some(salt_hex), Some(hash_hex)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Some(salt), Some(expected)) = (hex_decode(salt_hex), hex_decode(hash_hex)) else {
+        return false;
+    };
+    let actual = stretch_sha256(&salt, candidate.as_bytes());
+    constant_time_eq(&actual, &expected)
+}
+
+fn stretch_sha256(salt: &[u8], password: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(password);
+    let mut out: [u8; 32] = h.finalize().into();
+    for _ in 0..50_000 {
+        let mut round = Sha256::new();
+        round.update(out);
+        round.update(salt);
+        out = round.finalize().into();
+    }
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        out.push(u8::from_str_radix(&s[i..i + 2], 16).ok()?);
+    }
+    Some(out)
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1288,6 +1444,35 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(db.list_synced_models().unwrap().len(), 2);
         assert!(db.get_models_auto_sync());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_admin_password_and_sessions() {
+        let dir = std::env::temp_dir().join(format!("route_rs_auth_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("state.db")).unwrap();
+
+        assert!(!db.has_admin_password());
+        let initial = db.ensure_initial_admin_password().unwrap().unwrap();
+        assert!(initial.starts_with("rr-adm-"));
+        assert!(db.verify_admin_password(&initial));
+        assert!(!db.verify_admin_password("wrong-password"));
+        // Calling ensure again returns None since password already exists.
+        assert!(db.ensure_initial_admin_password().unwrap().is_none());
+
+        db.set_admin_password("my-secret-pass").unwrap();
+        assert!(db.verify_admin_password("my-secret-pass"));
+        assert!(!db.verify_admin_password(&initial));
+
+        let sess = db.create_admin_session(3600).unwrap();
+        assert!(db.verify_admin_session(&sess));
+        db.delete_admin_session(&sess).unwrap();
+        assert!(!db.verify_admin_session(&sess));
+
+        let s2 = db.create_admin_session(3600).unwrap();
+        db.clear_all_admin_sessions().unwrap();
+        assert!(!db.verify_admin_session(&s2));
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -64,6 +64,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/messages", post(handle_claude_messages))
         .route("/v1/responses", post(handle_openai_responses))
         .route("/v1/models", get(handle_list_models))
+        // Admin Auth (Dark Holo Web UI Login)
+        .route("/api/auth/status", get(api_auth_status))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/password", post(api_auth_change_password))
+        .route("/api/auth/revoke-sessions", post(api_auth_revoke_sessions))
         // Admin API for Dark Holo Web UI
         .route("/api/info", get(api_info))
         .route("/api/settings", get(api_get_settings).post(api_set_settings))
@@ -170,23 +176,193 @@ fn check_gateway_auth(st: &AppState, headers: &HeaderMap, fmt: WireFormat) -> Re
         .into_response())
 }
 
-fn check_admin_auth(cfg: &AppConfig, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(expected) = cfg.admin_token.as_deref() else {
-        return Ok(());
-    };
+const SESSION_COOKIE_NAME: &str = "route_session";
+const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn verify_admin_secret(st: &AppState, secret: &str) -> bool {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(expected) = st.config.admin_token.as_deref()
+        && constant_time_eq(expected.as_bytes(), trimmed.as_bytes())
+    {
+        return true;
+    }
+    st.db.verify_admin_password(trimmed)
+}
+
+fn is_admin_authenticated(st: &AppState, headers: &HeaderMap) -> bool {
+    let auth_required = st.config.admin_token.is_some() || st.db.has_admin_password();
+    if !auth_required {
+        return true;
+    }
+    if let Some(cookie_tok) = extract_cookie(headers, SESSION_COOKIE_NAME)
+        && st.db.verify_admin_session(cookie_tok)
+    {
+        return true;
+    }
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-    let x_tok = headers.get("x-admin-token").and_then(|v| v.to_str().ok());
-    if bearer == Some(expected) || x_tok == Some(expected) {
+        .and_then(|s| {
+            let t = s.trim();
+            if t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+                Some(t[7..].trim())
+            } else {
+                None
+            }
+        });
+    let x_tok = headers
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    for tok in [bearer, x_tok].into_iter().flatten() {
+        if verify_admin_secret(st, tok) || st.db.verify_admin_session(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_admin_auth(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if is_admin_authenticated(st, headers) {
         return Ok(());
     }
     Err((
         StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "Unauthorized admin token" })),
+        Json(json!({ "error": "Unauthorized — please sign in to the Web UI" })),
     )
         .into_response())
+}
+
+fn build_session_cookie(token: &str, max_age: i64) -> String {
+    format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+    )
+}
+
+async fn api_auth_status(State(st): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let cli_token_set = st.config.admin_token.is_some();
+    let password_configured = st.db.has_admin_password();
+    let auth_required = cli_token_set || password_configured;
+    let authenticated = is_admin_authenticated(&st, &headers);
+    Json(json!({
+        "auth_required": auth_required,
+        "authenticated": authenticated,
+        "cli_token_set": cli_token_set,
+        "password_configured": password_configured,
+    }))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    password: String,
+}
+
+async fn api_auth_login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> Response {
+    if !verify_admin_secret(&st, &req.password) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid admin password" })),
+        )
+            .into_response();
+    }
+    match st.db.create_admin_session(SESSION_TTL_SECS) {
+        Ok(tok) => {
+            let cookie = build_session_cookie(&tok, SESSION_TTL_SECS);
+            (
+                StatusCode::OK,
+                [(header::SET_COOKIE, cookie)],
+                Json(json!({ "ok": true })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_auth_logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(tok) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let _ = st.db.delete_admin_session(tok);
+    }
+    let clear = build_session_cookie("", 0);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear)],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    new_password: String,
+    revoke_other_sessions: Option<bool>,
+}
+
+async fn api_auth_change_password(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    if let Err(e) = st.db.set_admin_password(&req.new_password) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    if req.revoke_other_sessions.unwrap_or(true) {
+        let _ = st.db.clear_all_admin_sessions();
+        if let Ok(new_tok) = st.db.create_admin_session(SESSION_TTL_SECS) {
+            let cookie = build_session_cookie(&new_tok, SESSION_TTL_SECS);
+            return (
+                StatusCode::OK,
+                [(header::SET_COOKIE, cookie)],
+                Json(json!({ "ok": true, "sessions_rotated": true })),
+            )
+                .into_response();
+        }
+    }
+    Json(json!({ "ok": true, "sessions_rotated": false })).into_response()
+}
+
+async fn api_auth_revoke_sessions(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _ = st.db.clear_all_admin_sessions();
+    let clear = build_session_cookie("", 0);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear)],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
 }
 
 // ============================================================================
@@ -820,7 +996,7 @@ fn error_response(fmt: WireFormat, status: StatusCode, msg: &str) -> Response {
 // ============================================================================
 
 async fn api_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let require_api_key = st.db.get_require_api_key();
@@ -849,7 +1025,7 @@ async fn api_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 async fn api_get_settings(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     Json(json!({
@@ -874,7 +1050,7 @@ async fn api_set_settings(
     headers: HeaderMap,
     Json(req): Json<SettingsUpdateReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     if let Some(enabled) = req.opencode_free_enabled
@@ -915,7 +1091,7 @@ async fn api_set_settings(
 }
 
 async fn api_list_keys(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.list_gateway_keys() {
@@ -944,7 +1120,7 @@ async fn api_create_key(
     headers: HeaderMap,
     Json(req): Json<CreateKeyReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let name = req.name.as_deref().unwrap_or("Gateway Key");
@@ -969,7 +1145,7 @@ async fn api_patch_key(
     Path(id): Path<String>,
     Json(req): Json<PatchKeyReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.set_gateway_key_enabled(&id, req.enabled) {
@@ -992,7 +1168,7 @@ async fn api_delete_key(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.delete_gateway_key(&id) {
@@ -1097,7 +1273,7 @@ pub async fn sync_all_ready_providers(st: &AppState) -> Vec<ProviderSyncResult> 
 }
 
 async fn api_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let models = collect_managed_models(&st).await;
@@ -1129,7 +1305,7 @@ async fn api_sync_models(
     headers: HeaderMap,
     body: Option<Json<SyncModelsReq>>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let provider_arg = body.and_then(|Json(r)| r.provider).filter(|s| !s.trim().is_empty());
@@ -1171,7 +1347,7 @@ async fn api_toggle_models(
     headers: HeaderMap,
     Json(req): Json<ToggleModelsReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let mut targets = Vec::new();
@@ -1224,7 +1400,7 @@ async fn api_add_custom_model(
     headers: HeaderMap,
     Json(req): Json<AddCustomModelReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let Some(pid) = ProviderId::parse(&req.provider) else {
@@ -1262,7 +1438,7 @@ async fn api_delete_custom_model(
     headers: HeaderMap,
     Query(q): Query<DeleteCustomModelQuery>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.delete_custom_model(q.id.trim()) {
@@ -1276,7 +1452,7 @@ async fn api_delete_custom_model(
 }
 
 async fn api_stats(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.stats() {
@@ -1286,7 +1462,7 @@ async fn api_stats(State(st): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 async fn api_providers(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let list: Vec<Value> = ProviderId::ALL
@@ -1305,7 +1481,7 @@ async fn api_providers(State(st): State<AppState>, headers: HeaderMap) -> Respon
 }
 
 async fn api_list_accounts(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.list_accounts() {
@@ -1332,7 +1508,7 @@ async fn api_add_account(
     headers: HeaderMap,
     Json(req): Json<AddAccountReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let Some(pid) = ProviderId::parse(&req.provider) else {
@@ -1419,7 +1595,7 @@ async fn api_patch_account(
     Path(id): Path<String>,
     Json(req): Json<PatchAccountReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let Ok(Some(mut acct)) = st.db.get_account(&id) else {
@@ -1456,7 +1632,7 @@ async fn api_delete_account(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.delete_account(&id) {
@@ -1470,7 +1646,7 @@ async fn api_clear_cooldown(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.set_account_cooldown(&id, 0, None) {
@@ -1484,7 +1660,7 @@ async fn api_test_account(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let Ok(Some(acct)) = st.db.get_account(&id) else {
@@ -1516,7 +1692,7 @@ async fn api_oauth_start(
     headers: HeaderMap,
     Json(req): Json<OAuthStartReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st
@@ -1540,7 +1716,7 @@ async fn api_oauth_complete(
     headers: HeaderMap,
     Json(req): Json<OAuthCompleteReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.oauth.complete_flow(req.state.as_deref(), &req.code).await {
@@ -1604,7 +1780,7 @@ async fn api_oauth_cb_antigravity(
 // ============================================================================
 
 async fn api_list_routes(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.list_routes() {
@@ -1624,7 +1800,7 @@ async fn api_upsert_route(
     headers: HeaderMap,
     Json(req): Json<UpsertRouteReq>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let alias = req.alias.trim().to_string();
@@ -1652,7 +1828,7 @@ async fn api_delete_route(
     headers: HeaderMap,
     Path(alias): Path<String>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.delete_route(&alias) {
@@ -1672,7 +1848,7 @@ async fn api_list_logs(
     headers: HeaderMap,
     Query(q): Query<LogsQuery>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     let prov = q.provider.as_deref().filter(|s| !s.trim().is_empty());
@@ -1687,7 +1863,7 @@ async fn api_get_log(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.get_log(&id) {
@@ -1698,7 +1874,7 @@ async fn api_get_log(
 }
 
 async fn api_clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.db.clear_logs() {
@@ -1707,24 +1883,27 @@ async fn api_clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Respo
     }
 }
 
-async fn api_logs_stream(
-    State(st): State<AppState>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+async fn api_logs_stream(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
     let rx = st.logs.subscribe();
     let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|item| async move {
         match item {
             Ok(log) => {
                 let data = serde_json::to_string(&log).ok()?;
-                Some(Ok(Event::default().event("log").data(data)))
+                Some(Ok::<Event, Infallible>(Event::default().event("log").data(data)))
             }
             Err(_) => None,
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn api_local_llm_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     Json(st.local_llm.status().await).into_response()
@@ -1735,7 +1914,7 @@ async fn api_local_llm_save(
     headers: HeaderMap,
     Json(cfg): Json<LocalLlmConfig>,
 ) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.local_llm.save_config(&cfg) {
@@ -1745,7 +1924,7 @@ async fn api_local_llm_save(
 }
 
 async fn api_local_llm_start(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match st.local_llm.start_managed() {
@@ -1755,7 +1934,7 @@ async fn api_local_llm_start(State(st): State<AppState>, headers: HeaderMap) -> 
 }
 
 async fn api_local_llm_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_admin_auth(&st.config, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     st.local_llm.stop_managed();

@@ -11,8 +11,10 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     /// Optional API key required on `/v1/*` inference routes (empty = open localhost).
     pub gateway_api_key: Option<String>,
-    /// Optional password/token for `/api/*` admin UI routes (empty = open localhost).
+    /// Optional password/token for `/api/*` admin UI routes (overrides/adds to SQLite password).
     pub admin_token: Option<String>,
+    /// If true, regenerate a fresh admin password on startup and revoke existing sessions.
+    pub reset_admin_password: bool,
     /// Optional global fallback upstream proxy URL (e.g. `socks5h://127.0.0.1:1080`).
     pub default_proxy_url: Option<String>,
     /// Whether to persist full request/response bodies in SQLite & JSONL logs.
@@ -31,6 +33,7 @@ impl AppConfig {
             .unwrap_or_else(|_| default_data_dir());
         let mut gateway_api_key = env::var("ROUTE_API_KEY").ok().filter(|s| !s.trim().is_empty());
         let mut admin_token = env::var("ROUTE_ADMIN_TOKEN").ok().filter(|s| !s.trim().is_empty());
+        let mut reset_admin_password = false;
         let mut default_proxy_url = env::var("ROUTE_UPSTREAM_PROXY")
             .or_else(|_| env::var("HTTPS_PROXY"))
             .ok()
@@ -65,6 +68,10 @@ impl AppConfig {
                     admin_token = Some(args[i + 1].clone());
                     i += 2;
                 }
+                "--reset-admin-password" => {
+                    reset_admin_password = true;
+                    i += 1;
+                }
                 "--proxy" if i + 1 < args.len() => {
                     default_proxy_url = Some(args[i + 1].clone());
                     i += 2;
@@ -82,7 +89,8 @@ impl AppConfig {
                            -p, --port <PORT>         Bind port (default: 20128, env: ROUTE_PORT)\n  \
                            -d, --data-dir <DIR>      SQLite & JSONL data directory (env: ROUTE_DATA_DIR)\n  \
                                --api-key <KEY>       Optional bearer key for /v1/* (env: ROUTE_API_KEY)\n  \
-                               --admin-token <TOK>   Optional token for /api/* admin routes (env: ROUTE_ADMIN_TOKEN)\n  \
+                               --admin-token <TOK>   Optional password/token for Web UI login (env: ROUTE_ADMIN_TOKEN)\n  \
+                               --reset-admin-password Regenerate Web UI admin password & clear sessions\n  \
                                --proxy <URL>         Default upstream HTTP/SOCKS5 proxy (env: ROUTE_UPSTREAM_PROXY)\n  \
                                --no-log-payloads     Store metadata only, omit request/response bodies\n",
                         env!("CARGO_PKG_VERSION")
@@ -99,6 +107,7 @@ impl AppConfig {
             data_dir,
             gateway_api_key,
             admin_token,
+            reset_admin_password,
             default_proxy_url,
             log_payloads,
         }

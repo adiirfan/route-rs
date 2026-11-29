@@ -13,6 +13,9 @@ Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark H
   - **OpenCode Free** (zero-setup built-in provider, enabled by default with a settings toggle)
   - **OpenRouter** (`openrouter.ai/api/v1`)
   - **`llama.cpp` / Local LLM** (proxies `llama-server`, Ollama, or LM Studio + optional managed `llama-server` launcher)
+- **Web UI Admin Login**:
+  - Auto-generates an initial admin password (`rr-adm-...`) on first boot (printed in the startup banner) or accepts `--admin-token` / `ROUTE_ADMIN_TOKEN`.
+  - Protects the Dark Holo Web UI, every `/api/*` endpoint, and `/api/logs/stream` SSE using salted SHA-256 password hashing + `HttpOnly; SameSite=Lax` SQLite session cookies, with in-UI password change & logout-all-devices controls (and `--reset-admin-password` CLI recovery).
 - **Gateway API Key Protection**:
   - Auto-generates a secure `rr-sk-...` default key on first boot so `/v1/*` inference endpoints are protected out of the box (`Authorization: Bearer <key>`, `x-api-key: <key>`, or `x-goog-api-key: <key>`).
   - Manage multiple keys (create, copy, reveal, disable/enable, delete, usage counts) or toggle protection in the **API Keys** tab.
