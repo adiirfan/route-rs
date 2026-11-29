@@ -23,7 +23,7 @@ use crate::translator::{
 const CODEX_CLIENT_VERSION: &str = "1.0.0";
 const CODEX_USER_AGENT: &str = "codex_cli_rs/1.0.0 (Linux; x86_64)";
 const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.100 (external, cli)";
-const ANTIGRAVITY_IDE_UA: &str = "antigravity/ide/2.24.0 darwin/arm64";
+const ANTIGRAVITY_IDE_UA: &str = "antigravity/hub/3.0.0 darwin/arm64";
 
 pub struct UpstreamDispatch {
     pub response: Response,

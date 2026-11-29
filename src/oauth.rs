@@ -694,7 +694,7 @@ async fn discover_antigravity_project(client: &reqwest::Client, access_token: &s
 }
 
 pub fn antigravity_ide_node_ua() -> &'static str {
-    "antigravity/2.24.0 darwin/arm64 google-api-nodejs-client/10.3.0"
+    "antigravity/hub/3.0.0 darwin/arm64 google-api-nodejs-client/10.3.0"
 }
 
 fn parse_codex_id_token(id_token: &str) -> (Option<String>, Option<String>, Option<String>) {
