@@ -1,0 +1,119 @@
+name: CI & Cross-Platform Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.artifact }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: route-rs-windows-x86_64.exe
+            bin: route-rs.exe
+            tool: cargo
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: route-rs-linux-x86_64-musl
+            bin: route-rs
+            tool: cross
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            artifact: route-rs-linux-aarch64-musl
+            bin: route-rs
+            tool: cross
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: route-rs-macos-aarch64
+            bin: route-rs
+            tool: cargo
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: route-rs-macos-x86_64
+            bin: route-rs
+            tool: cargo
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+            artifact: route-rs-android-arm64
+            bin: route-rs
+            tool: android-ndk
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build (cargo)
+        if: matrix.tool == 'cargo'
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build (cross / static musl)
+        if: matrix.tool == 'cross'
+        run: |
+          cargo install cross --git https://github.com/cross-rs/cross
+          cross build --release --locked --target ${{ matrix.target }}
+
+      - name: Build (Android arm64 via NDK)
+        if: matrix.tool == 'android-ndk'
+        run: |
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
