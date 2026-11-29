@@ -18,6 +18,7 @@ Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark H
   - Manage multiple keys (create, copy, reveal, disable/enable, delete, usage counts) or toggle protection in the **API Keys** tab.
 - **Model Catalog & Visibility Control**:
   - Dedicated **Models** tab to search, filter, and enable/disable individual models or whole providers exposed in `/v1/models` and accepted by inference (disabled models return `HTTP 403`).
+  - **Live Provider Model Sync**: Auto-fetches fresh model lists from connected providers (startup, on account login, and every 30 minutes) plus one-click manual **Fetch from Providers** (all or per-provider) cached in SQLite.
   - Add custom models to any provider and test any active model directly from the **Quick Inference Test** dropdown.
 - **Universal Inference Endpoints**:
   - `POST /v1/chat/completions` (OpenAI Chat — Cursor, Cline, OpenCode, SDKs)

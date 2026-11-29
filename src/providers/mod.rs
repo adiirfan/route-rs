@@ -492,6 +492,347 @@ pub async fn probe_account(
     Ok(json!({ "ok": ok, "status": status, "detail": snippet }))
 }
 
+#[derive(Clone, Debug)]
+pub struct FetchedModel {
+    pub id: String,
+    pub name: String,
+    pub context_length: Option<u32>,
+}
+
+/// Fetch the live model list from a provider's upstream `/models` (or equivalent) API.
+pub async fn fetch_provider_models(
+    provider: ProviderId,
+    account: Option<&Account>,
+    proxies: &ProxyPool,
+    local_llm: &LocalLlmManager,
+) -> Result<Vec<FetchedModel>> {
+    let proxy_url = account.and_then(|a| a.proxy_url.as_deref());
+    let (client, _) = if provider == ProviderId::LocalLlm && proxy_url.is_none() {
+        proxies.client_for(None)?
+    } else {
+        proxies.client_for(proxy_url)?
+    };
+
+    let resp = match provider {
+        ProviderId::Claude => {
+            let acct = account.ok_or_else(|| anyhow!("No enabled Claude account configured"))?;
+            let is_oauth = acct.auth_type == "oauth" || acct.access_token.starts_with("sk-ant-oat");
+            let url = acct
+                .base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|b| {
+                    let b = b.trim_end_matches('/');
+                    if let Some(prefix) = b.strip_suffix("/messages") {
+                        format!("{prefix}/models")
+                    } else if b.ends_with("/models") {
+                        b.to_string()
+                    } else {
+                        format!("{b}/v1/models")
+                    }
+                })
+                .unwrap_or_else(|| "https://api.anthropic.com/v1/models".into());
+            let mut rb = client
+                .get(&url)
+                .header("Anthropic-Version", "2023-06-01");
+            if is_oauth {
+                rb = rb
+                    .header("Authorization", format!("Bearer {}", acct.access_token))
+                    .header("Anthropic-Beta", "oauth-2025-04-20")
+                    .header("User-Agent", "claude-cli/2.1.70 (external, cli)");
+            } else {
+                rb = rb.header("x-api-key", &acct.access_token);
+            }
+            rb.send().await.context("claude fetch models")?
+        }
+
+        ProviderId::Codex => {
+            let acct = account.ok_or_else(|| anyhow!("No enabled Codex account configured"))?;
+            let extra = acct.extra_value();
+            let mut rb = client
+                .get("https://chatgpt.com/backend-api/codex/models?client_version=0.120.0")
+                .header("Authorization", format!("Bearer {}", acct.access_token))
+                .header("originator", "codex_cli_rs")
+                .header("User-Agent", "codex_cli_rs/0.120.0 (Linux; x86_64)");
+            if let Some(ws) = extra.get("workspaceId").and_then(|v| v.as_str())
+                && !ws.is_empty()
+            {
+                rb = rb.header("chatgpt-account-id", ws);
+            }
+            let r = rb.send().await.context("codex fetch models")?;
+            if r.status().is_success() {
+                let txt = r.text().await.unwrap_or_default();
+                let parsed = serde_json::from_str::<Value>(&txt)
+                    .ok()
+                    .map(|v| parse_provider_models_json(provider, &v))
+                    .unwrap_or_default();
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+            // Retry without chatgpt-account-id header if workspace-scoped query returned empty.
+            client
+                .get("https://chatgpt.com/backend-api/codex/models?client_version=0.120.0")
+                .header("Authorization", format!("Bearer {}", acct.access_token))
+                .header("originator", "codex_cli_rs")
+                .header("User-Agent", "codex_cli_rs/0.120.0 (Linux; x86_64)")
+                .send()
+                .await
+                .context("codex fetch models retry")?
+        }
+
+        ProviderId::Antigravity => {
+            let acct = account.ok_or_else(|| anyhow!("No enabled Antigravity account configured"))?;
+            let base = acct
+                .base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://daily-cloudcode-pa.googleapis.com")
+                .trim_end_matches('/');
+            let extra = acct.extra_value();
+            let project_id = extra
+                .get("projectId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let body = if project_id.is_empty() {
+                json!({})
+            } else {
+                json!({ "project": project_id })
+            };
+            client
+                .post(format!("{base}/v1internal:fetchAvailableModels"))
+                .header("Authorization", format!("Bearer {}", acct.access_token))
+                .header("User-Agent", antigravity_ide_node_ua())
+                .json(&body)
+                .send()
+                .await
+                .context("antigravity fetch models")?
+        }
+
+        ProviderId::CommandCode => {
+            let acct = account.ok_or_else(|| anyhow!("No enabled Command Code account configured"))?;
+            let base = acct
+                .base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://api.commandcode.ai")
+                .trim_end_matches('/');
+            client
+                .get(format!("{base}/provider/v1/models"))
+                .header("Authorization", format!("Bearer {}", acct.access_token))
+                .send()
+                .await
+                .context("command-code fetch models")?
+        }
+
+        ProviderId::OpencodeGo => {
+            let acct = account.ok_or_else(|| anyhow!("No enabled OpenCode Go account configured"))?;
+            let base = acct
+                .base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://opencode.ai/zen/go/v1")
+                .trim_end_matches('/');
+            let r = client
+                .get(format!("{base}/models"))
+                .header("Authorization", format!("Bearer {}", acct.access_token))
+                .send()
+                .await
+                .context("opencode-go fetch models")?;
+            if r.status().is_success() {
+                r
+            } else {
+                client
+                    .get("https://opencode.ai/zen/v1/models")
+                    .header("Authorization", format!("Bearer {}", acct.access_token))
+                    .send()
+                    .await
+                    .context("opencode-go fallback fetch models")?
+            }
+        }
+
+        ProviderId::OpencodeFree => {
+            let base = account
+                .and_then(|a| a.base_url.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://opencode.ai/inference/v1")
+                .trim_end_matches('/');
+            client
+                .get(format!("{base}/models"))
+                .header("User-Agent", "opencode/1.18.31")
+                .send()
+                .await
+                .context("opencode-free fetch models")?
+        }
+
+        ProviderId::Openrouter => {
+            let base = account
+                .and_then(|a| a.base_url.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://openrouter.ai/api/v1")
+                .trim_end_matches('/');
+            let mut rb = client.get(format!("{base}/models"));
+            if let Some(acct) = account
+                && !acct.access_token.trim().is_empty()
+            {
+                rb = rb.header("Authorization", format!("Bearer {}", acct.access_token));
+            }
+            rb.send().await.context("openrouter fetch models")?
+        }
+
+        ProviderId::LocalLlm => {
+            let lcfg = local_llm.config();
+            let base = account
+                .and_then(|a| a.base_url.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&lcfg.base_url)
+                .trim_end_matches('/');
+            let api_key = account
+                .map(|a| a.access_token.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&lcfg.api_key);
+            let mut rb = client.get(format!("{base}/models"));
+            if !api_key.trim().is_empty() {
+                rb = rb.header("Authorization", format!("Bearer {}", api_key.trim()));
+            }
+            rb.send().await.context("local-llm fetch models")?
+        }
+    };
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let snippet: String = text.chars().take(240).collect();
+        return Err(anyhow!("HTTP {}: {}", status.as_u16(), snippet));
+    }
+
+    let val: Value = serde_json::from_str(&text).context("parse provider models JSON")?;
+    let parsed = parse_provider_models_json(provider, &val);
+    if parsed.is_empty() {
+        let snippet: String = text.chars().take(180).collect();
+        return Err(anyhow!("Provider returned 0 models (body: {snippet})"));
+    }
+    Ok(parsed)
+}
+
+fn parse_provider_models_json(provider: ProviderId, val: &Value) -> Vec<FetchedModel> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut hidden_fallback = Vec::new();
+
+    let push_into = |target: &mut Vec<FetchedModel>,
+                     seen: &mut std::collections::HashSet<String>,
+                     id: &str,
+                     name: Option<&str>,
+                     ctx: Option<u64>| {
+        let clean_id = id.trim();
+        if clean_id.is_empty() || !seen.insert(clean_id.to_string()) {
+            return;
+        }
+        let clean_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(clean_id)
+            .to_string();
+        target.push(FetchedModel {
+            id: clean_id.to_string(),
+            name: clean_name,
+            context_length: ctx.and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0),
+        });
+    };
+
+    // Case 1: Antigravity object map `{ "models": { "gemini-3-flash": { "displayName": ... } } }`
+    if let Some(obj) = val.get("models").and_then(|m| m.as_object()) {
+        for (k, v) in obj {
+            let id = v
+                .get("id")
+                .or_else(|| v.get("slug"))
+                .and_then(|x| x.as_str())
+                .unwrap_or(k.as_str());
+            let name = v
+                .get("displayName")
+                .or_else(|| v.get("display_name"))
+                .or_else(|| v.get("name"))
+                .and_then(|x| x.as_str());
+            let ctx = v
+                .get("contextWindow")
+                .or_else(|| v.get("context_window"))
+                .or_else(|| v.get("context_length"))
+                .or_else(|| v.get("maxTokens"))
+                .or_else(|| v.get("inputTokenLimit"))
+                .and_then(|x| x.as_u64());
+            push_into(&mut out, &mut seen, id, name, ctx);
+        }
+    }
+
+    // Case 2: Standard arrays (`data`, `models`, or top-level array)
+    let arr = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| val.get("models").and_then(|m| m.as_array()))
+        .or_else(|| val.as_array());
+
+    if let Some(items) = arr {
+        let mut hidden_seen = std::collections::HashSet::new();
+        for item in items {
+            if let Some(s) = item.as_str() {
+                push_into(&mut out, &mut seen, s, None, None);
+                continue;
+            }
+            let id = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .or_else(|| item.get("model"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let name = item
+                .get("display_name")
+                .or_else(|| item.get("displayName"))
+                .or_else(|| item.get("name"))
+                .and_then(|x| x.as_str());
+            let ctx = item
+                .get("context_window")
+                .or_else(|| item.get("context_length"))
+                .or_else(|| item.get("input_token_limit"))
+                .or_else(|| item.get("max_context_length"))
+                .and_then(|x| x.as_u64());
+
+            // Codex marks internal/deprecated models with visibility = "hide"
+            if provider == ProviderId::Codex
+                && item
+                    .get("visibility")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+            {
+                push_into(&mut hidden_fallback, &mut hidden_seen, id, name, ctx);
+                continue;
+            }
+            push_into(&mut out, &mut seen, id, name, ctx);
+        }
+    }
+
+    if out.is_empty() && !hidden_fallback.is_empty() {
+        out = hidden_fallback;
+    }
+
+    // For OpenCode Free, keep only the zero-cost models from the shared OpenCode inference catalog.
+    if provider == ProviderId::OpencodeFree {
+        let free_only: Vec<FetchedModel> = out
+            .iter()
+            .filter(|m| {
+                let low = m.id.to_ascii_lowercase();
+                low == "big-pickle" || low.ends_with("-free")
+            })
+            .cloned()
+            .collect();
+        if !free_only.is_empty() {
+            return free_only;
+        }
+    }
+
+    out
+}
+
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 fn random_base62(len: usize) -> String {
@@ -530,5 +871,38 @@ mod tests {
         assert_eq!(s.len(), 4 + 12 + 14);
         let low12 = u16::from_str_radix(&s[13..16], 16).unwrap();
         assert!((0xFC0..=0xFFF).contains(&low12), "low12={low12:#x} outside 0xFC0..=0xFFF");
+    }
+
+    #[test]
+    fn parses_codex_antigravity_and_openai_model_lists() {
+        let codex_val = json!({
+            "models": [
+                { "slug": "gpt-5.4", "display_name": "GPT-5.4", "context_window": 400000, "visibility": "list" },
+                { "slug": "hidden-model", "display_name": "Hidden", "visibility": "hide" }
+            ]
+        });
+        let c = parse_provider_models_json(ProviderId::Codex, &codex_val);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].id, "gpt-5.4");
+        assert_eq!(c[0].context_length, Some(400_000));
+
+        let agy_val = json!({
+            "models": {
+                "gemini-3-flash": { "displayName": "Gemini 3 Flash", "maxTokens": 1000000 }
+            }
+        });
+        let a = parse_provider_models_json(ProviderId::Antigravity, &agy_val);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, "gemini-3-flash");
+        assert_eq!(a[0].name, "Gemini 3 Flash");
+
+        let oa_val = json!({
+            "data": [
+                { "id": "hy4-flash-free" },
+                { "id": "big-pickle", "name": "Big Pickle" }
+            ]
+        });
+        let o = parse_provider_models_json(ProviderId::OpencodeFree, &oa_val);
+        assert_eq!(o.len(), 2);
     }
 }

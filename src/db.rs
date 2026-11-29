@@ -127,6 +127,16 @@ pub struct CustomModel {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncedModel {
+    pub full_id: String,
+    pub provider: String,
+    pub model_id: String,
+    pub name: String,
+    pub context_length: Option<u32>,
+    pub synced_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequestLog {
     pub id: String,
     pub ts: i64,
@@ -293,6 +303,16 @@ impl Db {
                 name TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS synced_models (
+                full_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                context_length INTEGER,
+                synced_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_synced_models_provider ON synced_models(provider);
             "#,
         )?;
         Ok(Self {
@@ -990,6 +1010,92 @@ impl Db {
         let _ = conn.execute("DELETE FROM model_visibility WHERE model_id = ?1", params![full_id]);
         Ok(n > 0)
     }
+
+    pub fn list_synced_models(&self) -> Result<Vec<SyncedModel>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT full_id, provider, model_id, name, context_length, synced_at
+             FROM synced_models
+             ORDER BY provider ASC, model_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let ctx: Option<i64> = row.get(4)?;
+            Ok(SyncedModel {
+                full_id: row.get(0)?,
+                provider: row.get(1)?,
+                model_id: row.get(2)?,
+                name: row.get(3)?,
+                context_length: ctx.and_then(|v| u32::try_from(v).ok()),
+                synced_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_synced_models_for_provider(
+        &self,
+        provider: &str,
+        models: &[(String, String, Option<u32>)],
+    ) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM synced_models WHERE provider = ?1", params![provider])?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO synced_models
+                    (full_id, provider, model_id, name, context_length, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (mid, name, ctx) in models {
+                let m = mid.trim();
+                if m.is_empty() {
+                    continue;
+                }
+                let full_id = format!("{provider}/{m}");
+                let display = if name.trim().is_empty() { m } else { name.trim() };
+                stmt.execute(params![
+                    full_id,
+                    provider,
+                    m,
+                    display,
+                    ctx.map(i64::from),
+                    now
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn get_models_auto_sync(&self) -> bool {
+        self.get_setting("models_auto_sync")
+            .ok()
+            .flatten()
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true)
+    }
+
+    pub fn set_models_auto_sync(&self, enabled: bool) -> Result<()> {
+        self.set_setting("models_auto_sync", if enabled { "true" } else { "false" })
+    }
+
+    pub fn get_last_model_sync(&self) -> Option<i64> {
+        self.get_setting("last_model_sync")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+    }
+
+    pub fn set_last_model_sync(&self, ts: i64) -> Result<()> {
+        self.set_setting("last_model_sync", &ts.to_string())
+    }
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1169,6 +1275,19 @@ mod tests {
         assert_eq!(db.list_custom_models().unwrap().len(), 1);
         assert!(db.delete_custom_model(&cm.full_id).unwrap());
         assert!(db.list_custom_models().unwrap().is_empty());
+
+        let count = db
+            .replace_synced_models_for_provider(
+                "codex",
+                &[
+                    ("gpt-5.4".into(), "GPT-5.4".into(), Some(400_000)),
+                    ("gpt-5.3-codex".into(), "GPT-5.3 Codex".into(), Some(400_000)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(db.list_synced_models().unwrap().len(), 2);
+        assert!(db.get_models_auto_sync());
 
         let _ = std::fs::remove_dir_all(dir);
     }

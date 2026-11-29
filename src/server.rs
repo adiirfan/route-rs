@@ -29,7 +29,7 @@ use crate::logging::LogHub;
 use crate::models::{ProviderId, parse_provider_model, static_models_for};
 use crate::oauth::OAuthManager;
 use crate::providers::local_llm::LocalLlmManager;
-use crate::providers::{dispatch_to_provider, probe_account};
+use crate::providers::{dispatch_to_provider, fetch_provider_models, probe_account};
 use crate::proxy::{ProxyPool, cooldown_secs_for_status, resolve_candidates};
 use crate::translator::{
     ClientSseEncoder, CollectedResponse, WireFormat, format_client_json, parse_client_request,
@@ -70,6 +70,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/keys", get(api_list_keys).post(api_create_key))
         .route("/api/keys/{id}", patch(api_patch_key).delete(api_delete_key))
         .route("/api/models", get(api_list_models))
+        .route("/api/models/sync", post(api_sync_models))
         .route("/api/models/toggle", post(api_toggle_models))
         .route("/api/models/custom", post(api_add_custom_model).delete(api_delete_custom_model))
         .route("/api/stats", get(api_stats))
@@ -312,9 +313,45 @@ async fn collect_managed_models(st: &AppState) -> Vec<ManagedModelItem> {
         ready_map.insert(*pid, ready);
     }
 
-    // 3. Static catalog models for all providers
+    // 3. Synced live models (preferred when available) or static catalog models per provider
+    let mut synced_by_provider: std::collections::HashMap<String, Vec<crate::db::SyncedModel>> =
+        std::collections::HashMap::new();
+    for sm in st.db.list_synced_models().unwrap_or_default() {
+        synced_by_provider
+            .entry(sm.provider.clone())
+            .or_default()
+            .push(sm);
+    }
+
     for pid in ProviderId::ALL {
         let ready = *ready_map.get(pid).unwrap_or(&false);
+        if let Some(synced_list) = synced_by_provider.get(pid.as_str())
+            && !synced_list.is_empty()
+        {
+            for sm in synced_list {
+                if !seen.insert(sm.full_id.clone()) {
+                    continue;
+                }
+                let enabled = !disabled.contains(&sm.full_id);
+                items.push(ManagedModelItem {
+                    id: sm.full_id.clone(),
+                    provider: pid.as_str().into(),
+                    provider_name: pid.display_name().into(),
+                    model_id: sm.model_id.clone(),
+                    name: sm.name.clone(),
+                    context_length: sm.context_length,
+                    enabled,
+                    provider_ready: ready,
+                    shown_in_inference: enabled && ready,
+                    is_custom: false,
+                    source: "synced".into(),
+                    created: sm.synced_at,
+                });
+            }
+        }
+
+        // Also merge any built-in catalog models not already present in the live synced set,
+        // so partial upstream responses (e.g. Codex gating) never drop known working models.
         for m in static_models_for(*pid) {
             let full_id = format!("{}/{}", pid.as_str(), m.id);
             if !seen.insert(full_id.clone()) {
@@ -800,6 +837,8 @@ async fn api_get_settings(State(st): State<AppState>, headers: HeaderMap) -> Res
         "opencode_free_enabled": st.db.get_opencode_free_enabled(),
         "require_api_key": st.db.get_require_api_key(),
         "cli_api_key_set": st.config.gateway_api_key.is_some(),
+        "models_auto_sync": st.db.get_models_auto_sync(),
+        "last_model_sync": st.db.get_last_model_sync(),
     }))
     .into_response()
 }
@@ -808,6 +847,7 @@ async fn api_get_settings(State(st): State<AppState>, headers: HeaderMap) -> Res
 struct SettingsUpdateReq {
     opencode_free_enabled: Option<bool>,
     require_api_key: Option<bool>,
+    models_auto_sync: Option<bool>,
 }
 
 async fn api_set_settings(
@@ -836,10 +876,21 @@ async fn api_set_settings(
         )
             .into_response();
     }
+    if let Some(auto_sync) = req.models_auto_sync
+        && let Err(e) = st.db.set_models_auto_sync(auto_sync)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
     Json(json!({
         "opencode_free_enabled": st.db.get_opencode_free_enabled(),
         "require_api_key": st.db.get_require_api_key(),
         "cli_api_key_set": st.config.gateway_api_key.is_some(),
+        "models_auto_sync": st.db.get_models_auto_sync(),
+        "last_model_sync": st.db.get_last_model_sync(),
     }))
     .into_response()
 }
@@ -935,6 +986,97 @@ async fn api_delete_key(
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProviderSyncResult {
+    pub provider: String,
+    pub ok: bool,
+    pub count: usize,
+    pub error: Option<String>,
+}
+
+/// Fetch & cache live models for a single provider in SQLite.
+pub async fn sync_models_for_provider(st: &AppState, pid: ProviderId) -> ProviderSyncResult {
+    let accounts = st
+        .db
+        .list_provider_accounts(pid.as_str())
+        .unwrap_or_default();
+    let fresh_acct = match accounts.first() {
+        Some(a) => match st.oauth.ensure_fresh_token(a).await {
+            Ok(u) => Some(u),
+            Err(e) => {
+                return ProviderSyncResult {
+                    provider: pid.as_str().into(),
+                    ok: false,
+                    count: 0,
+                    error: Some(format!("Token refresh failed: {e}")),
+                };
+            }
+        },
+        None => None,
+    };
+
+    match fetch_provider_models(pid, fresh_acct.as_ref(), &st.proxies, &st.local_llm).await {
+        Ok(fetched) => {
+            let tuples: Vec<(String, String, Option<u32>)> = fetched
+                .into_iter()
+                .map(|m| (m.id, m.name, m.context_length))
+                .collect();
+            match st
+                .db
+                .replace_synced_models_for_provider(pid.as_str(), &tuples)
+            {
+                Ok(n) => ProviderSyncResult {
+                    provider: pid.as_str().into(),
+                    ok: true,
+                    count: n,
+                    error: None,
+                },
+                Err(e) => ProviderSyncResult {
+                    provider: pid.as_str().into(),
+                    ok: false,
+                    count: 0,
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        Err(e) => ProviderSyncResult {
+            provider: pid.as_str().into(),
+            ok: false,
+            count: 0,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+/// Sync all providers that have an enabled account, plus zero-setup OpenCode Free (if enabled)
+/// and Local LLM (if reachable).
+pub async fn sync_all_ready_providers(st: &AppState) -> Vec<ProviderSyncResult> {
+    let opencode_free_on = st.db.get_opencode_free_enabled();
+    let mut targets = Vec::new();
+    for pid in ProviderId::ALL {
+        let has_acct = !st
+            .db
+            .list_provider_accounts(pid.as_str())
+            .unwrap_or_default()
+            .is_empty();
+        let should_sync = match *pid {
+            ProviderId::OpencodeFree => opencode_free_on || has_acct,
+            ProviderId::LocalLlm => true,
+            _ => has_acct,
+        };
+        if should_sync {
+            targets.push(*pid);
+        }
+    }
+
+    let futs = targets
+        .into_iter()
+        .map(|pid| sync_models_for_provider(st, pid));
+    let results = futures_util::future::join_all(futs).await;
+    let _ = st.db.set_last_model_sync(Utc::now().timestamp());
+    results
+}
+
 async fn api_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin_auth(&st.config, &headers) {
         return r;
@@ -943,13 +1085,57 @@ async fn api_list_models(State(st): State<AppState>, headers: HeaderMap) -> Resp
     let total = models.len();
     let enabled = models.iter().filter(|m| m.enabled).count();
     let shown_in_inference = models.iter().filter(|m| m.shown_in_inference).count();
+    let synced = models.iter().filter(|m| m.source == "synced").count();
     Json(json!({
         "summary": {
             "total": total,
             "enabled": enabled,
             "shown_in_inference": shown_in_inference,
+            "synced": synced,
+            "auto_sync": st.db.get_models_auto_sync(),
+            "last_synced_at": st.db.get_last_model_sync(),
         },
         "models": models,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SyncModelsReq {
+    provider: Option<String>,
+}
+
+async fn api_sync_models(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<SyncModelsReq>>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let provider_arg = body.and_then(|Json(r)| r.provider).filter(|s| !s.trim().is_empty());
+    let results = if let Some(p_str) = provider_arg {
+        let Some(pid) = ProviderId::parse(&p_str) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Unsupported provider '{p_str}'") })),
+            )
+                .into_response();
+        };
+        let r = sync_models_for_provider(&st, pid).await;
+        if r.ok {
+            let _ = st.db.set_last_model_sync(Utc::now().timestamp());
+        }
+        vec![r]
+    } else {
+        sync_all_ready_providers(&st).await
+    };
+
+    let any_ok = results.iter().any(|r| r.ok);
+    Json(json!({
+        "ok": any_ok,
+        "synced_at": st.db.get_last_model_sync(),
+        "results": results,
     }))
     .into_response()
 }
@@ -1185,7 +1371,15 @@ async fn api_add_account(
     };
 
     match st.db.upsert_account(acct) {
-        Ok(saved) => (StatusCode::CREATED, Json(saved.to_public())).into_response(),
+        Ok(saved) => {
+            if st.db.get_models_auto_sync() {
+                let st_bg = st.clone();
+                tokio::spawn(async move {
+                    let _ = sync_models_for_provider(&st_bg, pid).await;
+                });
+            }
+            (StatusCode::CREATED, Json(saved.to_public())).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
 }
@@ -1331,7 +1525,17 @@ async fn api_oauth_complete(
         return r;
     }
     match st.oauth.complete_flow(req.state.as_deref(), &req.code).await {
-        Ok(acct) => Json(acct.to_public()).into_response(),
+        Ok(acct) => {
+            if st.db.get_models_auto_sync()
+                && let Some(pid) = ProviderId::parse(&acct.provider)
+            {
+                let st_bg = st.clone();
+                tokio::spawn(async move {
+                    let _ = sync_models_for_provider(&st_bg, pid).await;
+                });
+            }
+            Json(acct.to_public()).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
     }
 }

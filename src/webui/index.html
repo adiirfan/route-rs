@@ -181,6 +181,11 @@
       <div style="color:var(--muted);font-size:12px;margin-bottom:10px">
         Enable or disable which models are exposed in <code>/v1/models</code> and accepted by inference endpoints. Disabled models return HTTP 403.
       </div>
+      <div class="row" style="margin-bottom:10px;gap:6px">
+        <button class="btn sm primary" id="syncAllModelsBtn" onclick="syncModels()">Fetch from Providers</button>
+        <button class="btn sm" id="autoSyncBtn" onclick="toggleModelsAutoSync()">Auto-Sync: ON</button>
+        <span style="color:var(--muted);font-family:var(--mono);font-size:11px" id="modLastSync">Last sync: never</span>
+      </div>
       <div class="row">
         <div class="col"><label>Search</label><input id="modSearch" placeholder="Filter by model ID or name..." oninput="renderModels()"></div>
         <div class="col" style="max-width:220px">
@@ -734,13 +739,58 @@ function getFilteredModels() {
 async function loadModels() {
   const res = await api('/api/models');
   modelsCache = res.models || [];
-  modelsSummary = res.summary || { total: modelsCache.length, enabled: 0, shown_in_inference: 0 };
+  modelsSummary = res.summary || { total: modelsCache.length, enabled: 0, shown_in_inference: 0, synced: 0, auto_sync: true, last_synced_at: null };
   const sp = document.getElementById('modShownPill');
   const tp = document.getElementById('modTotalPill');
+  const ab = document.getElementById('autoSyncBtn');
+  const ls = document.getElementById('modLastSync');
   if (sp) sp.textContent = `${modelsSummary.shown_in_inference} SHOWN IN /V1/MODELS`;
   if (tp) tp.textContent = `${modelsSummary.enabled} / ${modelsSummary.total} ENABLED`;
+  if (ab) ab.textContent = 'Auto-Sync: ' + (modelsSummary.auto_sync !== false ? 'ON (30m)' : 'OFF');
+  if (ls) ls.textContent = 'Last sync: ' + (modelsSummary.last_synced_at ? new Date(modelsSummary.last_synced_at * 1000).toLocaleTimeString() : 'never');
   renderModels();
   syncTestModelDropdown();
+}
+
+async function syncModels(provider = null) {
+  const btn = document.getElementById('syncAllModelsBtn');
+  if (btn && !provider) btn.textContent = 'Fetching...';
+  toast(provider ? `Fetching live models from ${provider}...` : 'Fetching live models from connected providers...');
+  try {
+    const res = await api('/api/models/sync', {
+      method: 'POST',
+      body: JSON.stringify(provider ? { provider } : {})
+    });
+    const results = res.results || [];
+    const okParts = results.filter(r => r.ok).map(r => `${r.provider}: ${r.count}`);
+    const errParts = results.filter(r => !r.ok).map(r => `${r.provider} (${r.error})`);
+    if (okParts.length) {
+      toast('Synced ' + okParts.join(', '));
+    } else if (errParts.length) {
+      toast('Fetch failed: ' + errParts[0]);
+    } else {
+      toast('No connected providers to fetch');
+    }
+    await loadModels();
+  } catch (e) {
+    toast('Sync error: ' + e.message);
+  } finally {
+    if (btn && !provider) btn.textContent = 'Fetch from Providers';
+  }
+}
+
+async function toggleModelsAutoSync() {
+  try {
+    const next = modelsSummary.auto_sync === false;
+    const res = await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({ models_auto_sync: next })
+    });
+    modelsSummary.auto_sync = res.models_auto_sync !== false;
+    const ab = document.getElementById('autoSyncBtn');
+    if (ab) ab.textContent = 'Auto-Sync: ' + (modelsSummary.auto_sync ? 'ON (30m)' : 'OFF');
+    toast('Auto-sync ' + (modelsSummary.auto_sync ? 'enabled (every 30m + on login)' : 'disabled'));
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 function renderModels() {
@@ -778,7 +828,11 @@ function renderModels() {
           ? '<span class="pill ok">SHOWN</span>'
           : '<span class="pill" style="color:var(--muted)">ENABLED (HIDDEN)</span>';
       const ctxBadge = m.context_length ? `<span class="pill">${fmtCtx(m.context_length)}</span>` : '';
-      const srcBadge = m.is_custom ? '<span class="pill holo">CUSTOM</span>' : (m.source === 'local' ? '<span class="pill holo">LIVE</span>' : '');
+      const srcBadge = m.is_custom
+        ? '<span class="pill holo">CUSTOM</span>'
+        : m.source === 'synced'
+          ? '<span class="pill holo">LIVE</span>'
+          : (m.source === 'local' ? '<span class="pill holo">LOCAL LIVE</span>' : '');
       const encId = encodeURIComponent(m.id);
       return `<div style="border:1px solid var(--border);background:${m.enabled ? '#0f0f0f' : '#0b0b0b'};opacity:${m.enabled ? '1' : '0.72'};padding:10px 12px;margin-bottom:8px">
         <div class="row" style="justify-content:space-between;margin-bottom:6px">
@@ -805,6 +859,7 @@ function renderModels() {
           <span style="color:var(--muted);font-family:var(--mono);font-size:11px">${enCount}/${g.items.length} enabled</span>
         </div>
         <div class="row" style="gap:6px">
+          ${g.provider !== 'fallback' ? `<button class="btn sm" onclick="syncModels('${esc(g.provider)}')">Fetch</button>` : ''}
           <button class="btn sm" onclick="bulkToggleProviderModels('${esc(g.provider)}', true)">All On</button>
           <button class="btn sm" onclick="bulkToggleProviderModels('${esc(g.provider)}', false)">All Off</button>
         </div>

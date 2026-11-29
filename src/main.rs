@@ -88,6 +88,22 @@ async fn main() -> Result<()> {
         started_at: Utc::now().timestamp(),
     };
 
+    // Background auto-sync of upstream provider model lists (startup + every 30 minutes).
+    let sync_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        loop {
+            if sync_state.db.get_models_auto_sync() {
+                let results = crate::server::sync_all_ready_providers(&sync_state).await;
+                let ok_count: usize = results.iter().filter(|r| r.ok).map(|r| r.count).sum();
+                if ok_count > 0 {
+                    tracing::info!("auto-synced {ok_count} live model(s) from upstream providers");
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+        }
+    });
+
     let app = build_router(state);
 
     axum::serve(listener, app)
