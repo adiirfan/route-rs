@@ -1182,7 +1182,9 @@ async function startOAuth(provider) {
     document.getElementById('oauthHint').innerHTML =
       provider === 'claude'
         ? `<b>Claude OAuth started.</b> Sign in on the opened page, copy the <code>code#state</code> shown on screen, and paste it below.`
-        : `<b>${esc(provider)} OAuth started</b> (loopback: ${currentOAuth.loopback_listening ? 'listening' : 'manual'}). If running locally it will complete automatically; on a remote server, paste the final redirect URL below.`;
+        : currentOAuth.loopback_listening
+          ? `<b>${esc(provider)} OAuth started</b> (loopback listening). Sign in and it will complete automatically; or paste the final redirect URL below.`
+          : `<b>${esc(provider)} OAuth started (manual paste mode).</b> Approve in the opened tab — it will redirect to a <code>localhost</code> URL that won't load on a remote server (this is normal!). Copy that full URL from your browser's address bar and paste it below.`;
     window.open(currentOAuth.auth_url, '_blank');
   } catch (e) { toast('OAuth error: ' + e.message); }
 }

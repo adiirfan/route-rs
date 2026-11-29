@@ -782,7 +782,7 @@ pub async fn start_oauth_flow(
     store: &Store,
     env: &Env,
     provider: &str,
-    gateway_origin: &str,
+    _gateway_origin: &str,
     label: Option<String>,
 ) -> Result<OAuthStartResult> {
     let state = random_url_token(24);
@@ -828,10 +828,9 @@ pub async fn start_oauth_flow(
         }
         "antigravity" => {
             let cid = antigravity_oauth_client_id(env);
-            let redirect = format!(
-                "{}/api/oauth/callback/antigravity",
-                gateway_origin.trim_end_matches('/')
-            );
+            // Google's Antigravity OAuth client is a Desktop RFC 8252 client that only accepts
+            // loopback redirect URIs (`http://localhost:<port>/...`), never public HTTPS domains.
+            let redirect = "http://localhost:51121/oauth-callback".to_string();
             let mut u = Url::parse(ANTIGRAVITY_AUTHORIZE_URL).map_err(|e| err(e.to_string()))?;
             u.query_pairs_mut()
                 .append_pair("client_id", &cid)
@@ -865,7 +864,7 @@ pub async fn start_oauth_flow(
         auth_url,
         redirect_uri,
         manual_paste_supported: true,
-        loopback_listening: provider == "antigravity",
+        loopback_listening: false,
     })
 }
 

@@ -129,10 +129,16 @@ impl OAuthManager {
             }
             "antigravity" => {
                 let client_id = antigravity_oauth_client_id();
-                let redirect = format!(
-                    "{}/api/oauth/callback/antigravity",
-                    gateway_base_url.trim_end_matches('/')
-                );
+                let is_local = gateway_base_url.starts_with("http://127.0.0.1")
+                    || gateway_base_url.starts_with("http://localhost");
+                let redirect = if is_local {
+                    format!(
+                        "{}/api/oauth/callback/antigravity",
+                        gateway_base_url.trim_end_matches('/')
+                    )
+                } else {
+                    "http://localhost:51121/oauth-callback".to_string()
+                };
                 let mut url = Url::parse(ANTIGRAVITY_AUTHORIZE_URL)?;
                 url.query_pairs_mut()
                     .append_pair("client_id", &client_id)
@@ -144,7 +150,7 @@ impl OAuthManager {
                     .append_pair("prompt", "consent")
                     .append_pair("code_challenge", &code_challenge)
                     .append_pair("code_challenge_method", "S256");
-                (url.to_string(), redirect, true)
+                (url.to_string(), redirect, is_local)
             }
             other => return Err(anyhow!("OAuth not supported for provider '{other}'")),
         };
