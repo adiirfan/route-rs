@@ -162,6 +162,26 @@
   <!-- PROVIDERS & OAUTH -->
   <section id="tab-providers" class="tab">
     <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="border:none;margin:0;padding:0">OpenCode Free (Zero-Setup Built-In)</h3>
+        <div class="row">
+          <span class="pill ok" id="ocFreePill">ENABLED</span>
+          <button class="btn sm" id="ocFreeBtn" onclick="toggleOpencodeFree()">Disable</button>
+        </div>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:8px">
+        Available immediately with no API key or login required (uses anonymous OpenCode Inference lane). Disable here if you only want paid/local providers.
+      </div>
+      <div class="row" style="gap:6px">
+        <span class="pill holo">opencode-free/big-pickle</span>
+        <span class="pill holo">opencode-free/deepseek-v4.1-flash-free</span>
+        <span class="pill holo">opencode-free/mimo-v2.6-flash-free</span>
+        <span class="pill holo">opencode-free/hy3-free</span>
+        <span class="pill holo">opencode-free/nemotron-3-ultra-free</span>
+      </div>
+    </div>
+
+    <div class="card">
       <h3>OAuth Subscription Login (PKCE)</h3>
       <div class="row" style="margin-bottom:10px">
         <div class="col"><label>Optional Account Label</label><input id="oauthLabel" placeholder="e.g. Personal Claude / Work Codex"></div>
@@ -191,6 +211,7 @@
             <option value="openrouter">OpenRouter (API Key)</option>
             <option value="command-code">Command Code (API Key)</option>
             <option value="opencode-go">OpenCode Go (API Key)</option>
+            <option value="opencode-free">OpenCode Free (Optional Proxy Override)</option>
             <option value="claude">Claude (API Key or claude setup-token)</option>
             <option value="codex">Codex (Bearer Token)</option>
             <option value="antigravity">Antigravity (Bearer Token)</option>
@@ -279,7 +300,7 @@
     <div class="card">
       <h3>Quick Inference Test</h3>
       <div class="row">
-        <div class="col" style="max-width:300px"><label>Model / Alias</label><input id="testModel" value="local-llm/local"></div>
+        <div class="col" style="max-width:300px"><label>Model / Alias</label><input id="testModel" value="opencode-free/big-pickle"></div>
         <div class="col"><label>Prompt</label><input id="testPrompt" value="Say hello in 5 words."></div>
         <div style="padding-top:18px"><button class="btn primary" onclick="runQuickTest()">Send</button></div>
       </div>
@@ -292,6 +313,7 @@
         <div class="row">
           <select id="logFilter" onchange="loadLogs()" style="width:160px;padding:4px 8px">
             <option value="">All Providers</option>
+            <option value="opencode-free">opencode-free</option>
             <option value="claude">claude</option>
             <option value="codex">codex</option>
             <option value="antigravity">antigravity</option>
@@ -333,6 +355,7 @@
 <script>
 let currentOAuth = null;
 let logsCache = [];
+let opencodeFreeEnabled = true;
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -365,6 +388,8 @@ document.querySelectorAll('nav button').forEach(btn => {
 
 async function loadInfoAndStats() {
   const [info, stats] = await Promise.all([api('/api/info'), api('/api/stats')]);
+  opencodeFreeEnabled = info.opencode_free_enabled !== false;
+  renderOpencodeFreeToggle();
   document.getElementById('hdrMeta').textContent = `v${info.version} • ${info.platform}`;
   const base = info.base_url;
   document.getElementById('clientSnippets').textContent =
@@ -376,7 +401,9 @@ OPENAI_API_KEY=route-rs
 ANTHROPIC_BASE_URL=${base}
 ANTHROPIC_AUTH_TOKEN=route-rs
 
-# Model prefix format: <provider>/<model>
+# Zero-setup free model (available out of the box):
+#   opencode-free/big-pickle  |  opencode-free/deepseek-v4.1-flash-free
+# Other providers (<provider>/<model>):
 #   claude/claude-sonnet-4-6  |  codex/gpt-5.4  |  antigravity/gemini-3-flash
 #   command-code/gpt-5.4      |  opencode-go/glm-5.3  |  openrouter/openai/gpt-4.1
 #   local-llm/local           |  or any alias defined in Fallback Routes`;
@@ -395,6 +422,27 @@ ANTHROPIC_AUTH_TOKEN=route-rs
       `<tr><td><span class="pill holo">${esc(p.provider)}</span></td><td>${p.requests}</td><td>${p.errors}</td><td>${p.input_tokens.toLocaleString()}</td><td>${p.output_tokens.toLocaleString()}</td><td>${p.avg_latency_ms} ms</td></tr>`
     ).join('');
   }
+}
+
+function renderOpencodeFreeToggle() {
+  const pill = document.getElementById('ocFreePill');
+  const btn = document.getElementById('ocFreeBtn');
+  if (!pill || !btn) return;
+  pill.className = 'pill ' + (opencodeFreeEnabled ? 'ok' : 'warn');
+  pill.textContent = opencodeFreeEnabled ? 'ENABLED (ZERO-SETUP)' : 'DISABLED';
+  btn.textContent = opencodeFreeEnabled ? 'Disable' : 'Enable';
+}
+
+async function toggleOpencodeFree() {
+  try {
+    const res = await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({ opencode_free_enabled: !opencodeFreeEnabled })
+    });
+    opencodeFreeEnabled = res.opencode_free_enabled !== false;
+    renderOpencodeFreeToggle();
+    toast('OpenCode Free ' + (opencodeFreeEnabled ? 'enabled' : 'disabled'));
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 async function loadAccounts() {

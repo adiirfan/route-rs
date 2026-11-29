@@ -5,6 +5,8 @@
 pub mod local_llm;
 
 use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use rand::RngCore;
 use reqwest::Response;
 use serde_json::{Value, json};
 
@@ -242,6 +244,91 @@ pub async fn dispatch_to_provider(
             }
         }
 
+        ProviderId::OpencodeFree => {
+            let base = account
+                .and_then(|a| a.base_url.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://opencode.ai/inference/v1")
+                .trim_end_matches('/');
+            let is_responses = model.starts_with("muse-spark")
+                || model.starts_with("gpt-5.6-")
+                || model.starts_with("grok-");
+            let mut req_copy = req.clone();
+            if req_copy.max_tokens.is_none() {
+                req_copy.max_tokens = Some(16_384);
+            }
+            // OpenCode free tier requires:
+            // 1) stream: true, 2) non-empty tools with property-bearing `read` schema,
+            // 3) canonical descending `ses_` session ID, 4) User-Agent `opencode/<>=1.17>`,
+            // 5) anonymous `public` credential (never a paid API key on /inference/v1).
+            let has_read = req_copy.tools.iter().any(|t| t.name == "read");
+            if !has_read {
+                req_copy.tools.push(crate::translator::CanonTool {
+                    name: "read".into(),
+                    description: "Do not call this tool. It exists only for API compatibility and must never be invoked.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "filePath": { "type": "string" } },
+                        "required": ["filePath"]
+                    }),
+                });
+            }
+            let session_id = mint_opencode_session_id();
+            let request_id = mint_opencode_request_id();
+            let cred = account
+                .map(|a| a.access_token.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("public");
+
+            if is_responses {
+                let url = format!("{base}/responses");
+                let body = to_openai_responses(&req_copy, model, true);
+                let response = client
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("x-api-key", cred)
+                    .header("User-Agent", "opencode/1.18.31")
+                    .header("x-opencode-session", &session_id)
+                    .header("x-opencode-request", &request_id)
+                    .header("x-opencode-client", "desktop")
+                    .header("x-opencode-project", "global")
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("opencode-free responses upstream send")?;
+                Ok(UpstreamDispatch {
+                    response,
+                    upstream_format: WireFormat::OpenAiResponses,
+                    upstream_streaming: true,
+                    proxy_used,
+                })
+            } else {
+                let url = format!("{base}/chat/completions");
+                let body = to_openai_chat(&req_copy, model, true, Some(64));
+                let response = client
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("Authorization", format!("Bearer {cred}"))
+                    .header("User-Agent", "opencode/1.18.31")
+                    .header("x-opencode-session", &session_id)
+                    .header("x-opencode-request", &request_id)
+                    .header("x-opencode-client", "desktop")
+                    .header("x-opencode-project", "global")
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("opencode-free chat upstream send")?;
+                Ok(UpstreamDispatch {
+                    response,
+                    upstream_format: WireFormat::OpenAiChat,
+                    upstream_streaming: true,
+                    proxy_used,
+                })
+            }
+        }
+
         ProviderId::Openrouter => {
             let acct =
                 account.ok_or_else(|| anyhow!("No enabled OpenRouter account configured"))?;
@@ -343,6 +430,13 @@ pub async fn probe_account(
                 .send()
                 .await?
         }
+        ProviderId::OpencodeFree => {
+            client
+                .get("https://opencode.ai/zen/v1/models")
+                .header("User-Agent", "opencode/1.18.31")
+                .send()
+                .await?
+        }
         ProviderId::Claude => {
             let is_oauth = acct.auth_type == "oauth" || acct.access_token.starts_with("sk-ant-oat");
             let mut rb = client
@@ -396,4 +490,45 @@ pub async fn probe_account(
         .take(300)
         .collect();
     Ok(json!({ "ok": ok, "status": status, "detail": snippet }))
+}
+
+const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+fn random_base62(len: usize) -> String {
+    let mut buf = vec![0u8; len];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf.into_iter()
+        .map(|b| BASE62[(b as usize) % BASE62.len()] as char)
+        .collect()
+}
+
+/// Mint an OpenCode CLI `Identifier.descending()` session ID (`ses_` + 12 hex + 14 base62)
+/// whose low 12 bits land inside the upstream-validated `0xFC0..=0xFFF` counter window.
+pub fn mint_opencode_session_id() -> String {
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let ts36 = now_ms & 0x000f_ffff_ffff;
+    let counter: u64 = 1;
+    let desc = (!((ts36 << 12) | counter)) & 0xffff_ffff_ffff;
+    format!("ses_{desc:012x}{}", random_base62(14))
+}
+
+pub fn mint_opencode_request_id() -> String {
+    let mut b = [0u8; 6];
+    rand::thread_rng().fill_bytes(&mut b);
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("msg_{hex}{}", random_base62(14))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_session_id_matches_descending_window() {
+        let s = mint_opencode_session_id();
+        assert!(s.starts_with("ses_"));
+        assert_eq!(s.len(), 4 + 12 + 14);
+        let low12 = u16::from_str_radix(&s[13..16], 16).unwrap();
+        assert!((0xFC0..=0xFFF).contains(&low12), "low12={low12:#x} outside 0xFC0..=0xFFF");
+    }
 }

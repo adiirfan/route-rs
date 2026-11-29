@@ -82,10 +82,13 @@ pub fn resolve_candidates(db: &Db, requested_model: &str) -> Vec<DispatchCandida
 
     for spec in target_specs {
         let (pid, model) = parse_provider_model(&spec);
+        if pid == ProviderId::OpencodeFree && !db.get_opencode_free_enabled() {
+            continue;
+        }
         let accounts = db.list_provider_accounts(pid.as_str()).unwrap_or_default();
 
-        if accounts.is_empty() && pid == ProviderId::LocalLlm {
-            // Local llama.cpp works even with zero account rows (uses LocalLlmConfig).
+        if accounts.is_empty() && matches!(pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) {
+            // Local llama.cpp and OpenCode Free (anonymous `Bearer public`) work with zero accounts.
             ready.push(DispatchCandidate {
                 provider: pid,
                 model,

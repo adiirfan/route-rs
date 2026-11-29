@@ -65,6 +65,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", get(handle_list_models))
         // Admin API for Dark Holo Web UI
         .route("/api/info", get(api_info))
+        .route("/api/settings", get(api_get_settings).post(api_set_settings))
         .route("/api/stats", get(api_stats))
         .route("/api/providers", get(api_providers))
         .route("/api/accounts", get(api_list_accounts).post(api_add_account))
@@ -207,14 +208,19 @@ async fn handle_list_models(State(st): State<AppState>, headers: HeaderMap) -> R
         }
     }
 
-    // Add catalog models for all providers that have at least one enabled account (or local-llm).
+    // Add catalog models for all providers that have at least one enabled account
+    // (plus local-llm and zero-setup opencode-free when enabled).
+    let opencode_free_on = st.db.get_opencode_free_enabled();
     for pid in ProviderId::ALL {
+        if *pid == ProviderId::OpencodeFree && !opencode_free_on {
+            continue;
+        }
         let has_acct = !st
             .db
             .list_provider_accounts(pid.as_str())
             .unwrap_or_default()
             .is_empty();
-        if !has_acct && *pid != ProviderId::LocalLlm {
+        if !has_acct && !matches!(*pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) {
             continue;
         }
         for m in static_models_for(*pid) {
@@ -591,8 +597,47 @@ async fn api_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
         "default_proxy": st.config.default_proxy_url,
         "gateway_auth_enabled": st.config.gateway_api_key.is_some(),
         "log_payloads": st.logs.log_payloads,
+        "opencode_free_enabled": st.db.get_opencode_free_enabled(),
         "uptime_secs": (Utc::now().timestamp() - st.started_at).max(0),
         "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+    }))
+    .into_response()
+}
+
+async fn api_get_settings(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    Json(json!({
+        "opencode_free_enabled": st.db.get_opencode_free_enabled(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SettingsUpdateReq {
+    opencode_free_enabled: Option<bool>,
+}
+
+async fn api_set_settings(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SettingsUpdateReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    if let Some(enabled) = req.opencode_free_enabled
+        && let Err(e) = st.db.set_opencode_free_enabled(enabled)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "opencode_free_enabled": st.db.get_opencode_free_enabled(),
     }))
     .into_response()
 }
@@ -668,13 +713,14 @@ async fn api_add_account(
     let auth_type = req.auth_type.unwrap_or_else(|| {
         if token.starts_with("sk-ant-oat") {
             "oauth".into()
-        } else if pid == ProviderId::LocalLlm && token.is_empty() {
+        } else if matches!(pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) && token.is_empty()
+        {
             "none".into()
         } else {
             "apikey".into()
         }
     });
-    if token.is_empty() && pid != ProviderId::LocalLlm {
+    if token.is_empty() && !matches!(pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "access_token / API key is required" })),

@@ -10,6 +10,7 @@ pub enum ProviderId {
     Antigravity,
     CommandCode,
     OpencodeGo,
+    OpencodeFree,
     Openrouter,
     LocalLlm,
 }
@@ -21,6 +22,7 @@ impl ProviderId {
         ProviderId::Antigravity,
         ProviderId::CommandCode,
         ProviderId::OpencodeGo,
+        ProviderId::OpencodeFree,
         ProviderId::Openrouter,
         ProviderId::LocalLlm,
     ];
@@ -32,6 +34,7 @@ impl ProviderId {
             ProviderId::Antigravity => "antigravity",
             ProviderId::CommandCode => "command-code",
             ProviderId::OpencodeGo => "opencode-go",
+            ProviderId::OpencodeFree => "opencode-free",
             ProviderId::Openrouter => "openrouter",
             ProviderId::LocalLlm => "local-llm",
         }
@@ -44,6 +47,7 @@ impl ProviderId {
             ProviderId::Antigravity => "Antigravity (Google)",
             ProviderId::CommandCode => "Command Code",
             ProviderId::OpencodeGo => "OpenCode Go",
+            ProviderId::OpencodeFree => "OpenCode Free (Zen)",
             ProviderId::Openrouter => "OpenRouter",
             ProviderId::LocalLlm => "llama.cpp / Local LLM",
         }
@@ -55,7 +59,10 @@ impl ProviderId {
             "codex" | "cx" | "openai-codex" => Some(ProviderId::Codex),
             "antigravity" | "agy" | "ag" => Some(ProviderId::Antigravity),
             "command-code" | "commandcode" | "cmd" => Some(ProviderId::CommandCode),
-            "opencode-go" | "opencode" | "oc-go" => Some(ProviderId::OpencodeGo),
+            "opencode-go" | "oc-go" => Some(ProviderId::OpencodeGo),
+            "opencode-free" | "opencode-zen" | "opencode" | "oc-free" | "zen" => {
+                Some(ProviderId::OpencodeFree)
+            }
             "openrouter" | "or" => Some(ProviderId::Openrouter),
             "local-llm" | "local" | "llama" | "llamacpp" | "llama.cpp" | "ollama" => {
                 Some(ProviderId::LocalLlm)
@@ -75,6 +82,7 @@ impl ProviderId {
             ProviderId::Antigravity => "https://daily-cloudcode-pa.googleapis.com",
             ProviderId::CommandCode => "https://api.commandcode.ai",
             ProviderId::OpencodeGo => "https://opencode.ai/zen/go/v1",
+            ProviderId::OpencodeFree => "https://opencode.ai/inference/v1",
             ProviderId::Openrouter => "https://openrouter.ai/api/v1",
             ProviderId::LocalLlm => "http://127.0.0.1:8080/v1",
         }
@@ -142,6 +150,15 @@ pub fn static_models_for(provider: ProviderId) -> Vec<ModelInfo> {
             m("minimax-m3", "MiniMax M3", "claude", 1_048_576),
             m("mimo-v2.5-pro", "MiMo-V2.5 Pro", "openai", 200_000),
         ],
+        ProviderId::OpencodeFree => vec![
+            m("big-pickle", "Big Pickle (Free)", "openai", 200_000),
+            m("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free", "openai", 200_000),
+            m("mimo-v2.6-flash-free", "MiMo V2.6 Flash Free", "openai", 1_048_576),
+            m("hy3-free", "HY3 Free", "openai", 200_000),
+            m("nemotron-3-ultra-free", "Nemotron 3 Ultra Free", "openai", 200_000),
+            m("north-mini-code-free", "North Mini Code Free", "openai", 200_000),
+            m("muse-spark-1.3-contributor-free", "Muse Spark 1.3 Free", "openai-responses", 1_048_576),
+        ],
         ProviderId::Openrouter => vec![
             m("anthropic/claude-sonnet-4", "Claude Sonnet 4 (OR)", "openai", 200_000),
             m("openai/gpt-4.1", "GPT-4.1 (OR)", "openai", 1_047_576),
@@ -173,6 +190,9 @@ pub fn parse_provider_model(spec: &str) -> (ProviderId, String) {
     }
     if lower.starts_with("gemini-") {
         return (ProviderId::Antigravity, trimmed.to_string());
+    }
+    if lower == "big-pickle" || (lower.ends_with("-free") && !trimmed.contains('/')) {
+        return (ProviderId::OpencodeFree, trimmed.to_string());
     }
     if lower.starts_with("glm-") || lower.starts_with("kimi-") || lower.starts_with("mimo-") {
         return (ProviderId::OpencodeGo, trimmed.to_string());

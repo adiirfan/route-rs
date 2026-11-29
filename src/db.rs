@@ -681,6 +681,18 @@ impl Db {
         let json = serde_json::to_string(cfg)?;
         self.set_setting("local_llm_config", &json)
     }
+
+    pub fn get_opencode_free_enabled(&self) -> bool {
+        self.get_setting("opencode_free_enabled")
+            .ok()
+            .flatten()
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true)
+    }
+
+    pub fn set_opencode_free_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_setting("opencode_free_enabled", if enabled { "true" } else { "false" })
+    }
 }
 
 fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
