@@ -152,12 +152,14 @@ pub fn static_models_for(provider: ProviderId) -> Vec<ModelInfo> {
         ],
         ProviderId::OpencodeFree => vec![
             m("big-pickle", "Big Pickle (Free)", "openai", 200_000),
+            m("hy4-flash-free", "HY4 Flash Free", "openai", 200_000),
             m("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free", "openai", 200_000),
             m("mimo-v2.6-flash-free", "MiMo V2.6 Flash Free", "openai", 1_048_576),
-            m("hy3-free", "HY3 Free", "openai", 200_000),
-            m("nemotron-3-ultra-free", "Nemotron 3 Ultra Free", "openai", 200_000),
-            m("north-mini-code-free", "North Mini Code Free", "openai", 200_000),
-            m("muse-spark-1.3-contributor-free", "Muse Spark 1.3 Free", "openai-responses", 1_048_576),
+            m("flint-40b-free", "Flint 40B Free", "openai", 200_000),
+            m("nemotron-3.5-lightning-free", "Nemotron 3.5 Lightning Free", "openai", 200_000),
+            m("iceman-free", "Iceman Free", "openai", 200_000),
+            m("beam-free", "Beam Free", "openai", 200_000),
+            m("seaglass-alpha-free", "Seaglass Alpha Free", "openai", 200_000),
         ],
         ProviderId::Openrouter => vec![
             m("anthropic/claude-sonnet-4", "Claude Sonnet 4 (OR)", "openai", 200_000),
