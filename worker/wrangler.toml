@@ -1,0 +1,23 @@
+name = "route-rs"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-01-01"
+
+[build]
+command = "cargo install -q worker-build && worker-build --release"
+
+# Create your free D1 database with:
+#   npx wrangler d1 create route-rs-db
+# Then paste the returned database_id below and initialize the schema:
+#   npx wrangler d1 execute route-rs-db --remote --file=./schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "route-rs-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+# Store full request/response bodies in D1 logs ("true" or "false")
+ROUTE_LOG_PAYLOADS = "true"
+
+# Recommended secrets (set via `npx wrangler secret put <NAME>`):
+#   ROUTE_ADMIN_TOKEN  -> Admin password/token for Dark Holo Web UI login
+#   ROUTE_API_KEY      -> Optional extra static bearer key for /v1/* (D1 keys also work)

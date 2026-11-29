@@ -1,4 +1,7 @@
 /target
+/worker/target
+/worker/build
+/worker/.wrangler
 *.db
 *.db-wal
 *.db-shm

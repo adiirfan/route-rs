@@ -51,6 +51,31 @@ route-rs \
   --proxy socks5h://127.0.0.1:1080
 ```
 
+## Deploy to Cloudflare Workers Free (Rust WASM + D1)
+
+The [`worker/`](worker/) crate compiles `route-rs` directly to **Cloudflare Workers** (`workers-rs` + **Cloudflare D1** SQLite), sharing `src/models.rs`, `src/translator.rs`, and the embedded Dark Holo Web UI (`src/webui/index.html`) with the native binary.
+
+```bash
+# 1. Install the Rust WASM target once
+rustup target add wasm32-unknown-unknown
+
+# 2. Create a free Cloudflare D1 database
+cd worker
+npx wrangler d1 create route-rs-db
+# -> Copy the printed `database_id` into worker/wrangler.toml
+
+# 3. Initialize the D1 schema
+npx wrangler d1 execute route-rs-db --remote --file=./schema.sql
+
+# 4. (Recommended) Set your Web UI admin password as a Worker secret
+npx wrangler secret put ROUTE_ADMIN_TOKEN
+
+# 5. Build & deploy to Cloudflare Workers Free!
+npx wrangler deploy
+```
+
+> **Tip:** If you skip step 4, opening your deployed `https://route-rs.<subdomain>.workers.dev/` URL shows a **First-Time Setup** screen to create your Web UI admin password in D1. For OAuth login on Workers: Antigravity redirects directly to your Worker HTTPS callback; Claude & Codex use the manual paste-URL/code flow built into the UI.
+
 ## Cross-Platform Builds
 
 Because `route-rs` uses pure-Rust `rustls` and `rusqlite` (`bundled`), it compiles cleanly everywhere:
