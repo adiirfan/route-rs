@@ -1,6 +1,7 @@
 //! Axum HTTP server: OpenAI/Claude/Responses inference endpoints, admin API,
 //! OAuth callbacks, live SSE log stream, and embedded Dark Holo Web UI.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,7 +26,7 @@ use uuid::Uuid;
 use crate::config::AppConfig;
 use crate::db::{Account, Db, LocalLlmConfig, RequestLog, constant_time_eq};
 use crate::logging::LogHub;
-use crate::models::{ProviderId, static_models_for};
+use crate::models::{ProviderId, parse_provider_model, static_models_for};
 use crate::oauth::OAuthManager;
 use crate::providers::local_llm::LocalLlmManager;
 use crate::providers::{dispatch_to_provider, probe_account};
@@ -68,6 +69,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings", get(api_get_settings).post(api_set_settings))
         .route("/api/keys", get(api_list_keys).post(api_create_key))
         .route("/api/keys/{id}", patch(api_patch_key).delete(api_delete_key))
+        .route("/api/models", get(api_list_models))
+        .route("/api/models/toggle", post(api_toggle_models))
+        .route("/api/models/custom", post(api_add_custom_model).delete(api_delete_custom_model))
         .route("/api/stats", get(api_stats))
         .route("/api/providers", get(api_providers))
         .route("/api/accounts", get(api_list_accounts).post(api_add_account))
@@ -221,60 +225,173 @@ async fn handle_openai_responses(
     run_inference(st, "/v1/responses", WireFormat::OpenAiResponses, body).await
 }
 
-async fn handle_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_gateway_auth(&st, &headers, WireFormat::OpenAiChat) {
-        return r;
-    }
+#[derive(Clone, Debug, serde::Serialize)]
+struct ManagedModelItem {
+    id: String,
+    provider: String,
+    provider_name: String,
+    model_id: String,
+    name: String,
+    context_length: Option<u32>,
+    enabled: bool,
+    provider_ready: bool,
+    shown_in_inference: bool,
+    is_custom: bool,
+    source: String, // "fallback" | "local" | "catalog" | "custom"
+    created: i64,
+}
+
+async fn collect_managed_models(st: &AppState) -> Vec<ManagedModelItem> {
     let now = Utc::now().timestamp();
-    let mut data = Vec::new();
+    let disabled = st.db.get_disabled_models().unwrap_or_default();
+    let opencode_free_on = st.db.get_opencode_free_enabled();
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
 
-    // Add configured fallback route aliases first.
+    // 1. Configured fallback route aliases
     for route in st.db.list_routes().unwrap_or_default() {
-        data.push(json!({
-            "id": route.alias,
-            "object": "model",
-            "created": route.updated_at,
-            "owned_by": "route-rs-fallback",
-        }));
+        if !seen.insert(route.alias.clone()) {
+            continue;
+        }
+        let enabled = !disabled.contains(&route.alias);
+        items.push(ManagedModelItem {
+            id: route.alias.clone(),
+            provider: "fallback".into(),
+            provider_name: "Fallback Routes".into(),
+            model_id: route.alias.clone(),
+            name: format!("Route -> {}", route.targets.join(" -> ")),
+            context_length: None,
+            enabled,
+            provider_ready: true,
+            shown_in_inference: enabled,
+            is_custom: false,
+            source: "fallback".into(),
+            created: route.updated_at,
+        });
     }
 
-    // Add live discovered local llama.cpp models.
+    // 2. Live discovered local llama.cpp models
     let (local_ok, local_models, _) = st.local_llm.discover_models().await;
     if local_ok {
         for m in local_models {
-            data.push(json!({
-                "id": format!("local-llm/{m}"),
-                "object": "model",
-                "created": now,
-                "owned_by": "local-llm",
-            }));
+            let full_id = format!("local-llm/{m}");
+            if !seen.insert(full_id.clone()) {
+                continue;
+            }
+            let enabled = !disabled.contains(&full_id);
+            items.push(ManagedModelItem {
+                id: full_id,
+                provider: "local-llm".into(),
+                provider_name: ProviderId::LocalLlm.display_name().into(),
+                model_id: m.clone(),
+                name: format!("{m} (Live Local)"),
+                context_length: None,
+                enabled,
+                provider_ready: true,
+                shown_in_inference: enabled,
+                is_custom: false,
+                source: "local".into(),
+                created: now,
+            });
         }
     }
 
-    // Add catalog models for all providers that have at least one enabled account
-    // (plus local-llm and zero-setup opencode-free when enabled).
-    let opencode_free_on = st.db.get_opencode_free_enabled();
+    // Precompute provider readiness once
+    let mut ready_map = std::collections::HashMap::new();
     for pid in ProviderId::ALL {
-        if *pid == ProviderId::OpencodeFree && !opencode_free_on {
-            continue;
-        }
         let has_acct = !st
             .db
             .list_provider_accounts(pid.as_str())
             .unwrap_or_default()
             .is_empty();
-        if !has_acct && !matches!(*pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) {
-            continue;
-        }
+        let ready = match *pid {
+            ProviderId::OpencodeFree => opencode_free_on,
+            ProviderId::LocalLlm => true,
+            _ => has_acct,
+        };
+        ready_map.insert(*pid, ready);
+    }
+
+    // 3. Static catalog models for all providers
+    for pid in ProviderId::ALL {
+        let ready = *ready_map.get(pid).unwrap_or(&false);
         for m in static_models_for(*pid) {
-            data.push(json!({
-                "id": format!("{}/{}", pid.as_str(), m.id),
-                "object": "model",
-                "created": now,
-                "owned_by": pid.as_str(),
-            }));
+            let full_id = format!("{}/{}", pid.as_str(), m.id);
+            if !seen.insert(full_id.clone()) {
+                continue;
+            }
+            let enabled = !disabled.contains(&full_id);
+            items.push(ManagedModelItem {
+                id: full_id,
+                provider: pid.as_str().into(),
+                provider_name: pid.display_name().into(),
+                model_id: m.id,
+                name: m.name,
+                context_length: Some(m.context_length),
+                enabled,
+                provider_ready: ready,
+                shown_in_inference: enabled && ready,
+                is_custom: false,
+                source: "catalog".into(),
+                created: now,
+            });
         }
     }
+
+    // 4. User-added custom models
+    for cm in st.db.list_custom_models().unwrap_or_default() {
+        if !seen.insert(cm.full_id.clone()) {
+            continue;
+        }
+        let pid = ProviderId::parse(&cm.provider);
+        let ready = pid
+            .and_then(|p| ready_map.get(&p).copied())
+            .unwrap_or(false);
+        let pname = pid
+            .map(|p| p.display_name().to_string())
+            .unwrap_or_else(|| cm.provider.clone());
+        let enabled = !disabled.contains(&cm.full_id);
+        items.push(ManagedModelItem {
+            id: cm.full_id,
+            provider: cm.provider,
+            provider_name: pname,
+            model_id: cm.model_id,
+            name: cm.name,
+            context_length: None,
+            enabled,
+            provider_ready: ready,
+            shown_in_inference: enabled && ready,
+            is_custom: true,
+            source: "custom".into(),
+            created: cm.created_at,
+        });
+    }
+
+    items
+}
+
+async fn handle_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_gateway_auth(&st, &headers, WireFormat::OpenAiChat) {
+        return r;
+    }
+    let items = collect_managed_models(&st).await;
+    let data: Vec<Value> = items
+        .into_iter()
+        .filter(|m| m.shown_in_inference)
+        .map(|m| {
+            let owned_by = if m.provider == "fallback" {
+                "route-rs-fallback".to_string()
+            } else {
+                m.provider
+            };
+            json!({
+                "id": m.id,
+                "object": "model",
+                "created": m.created,
+                "owned_by": owned_by,
+            })
+        })
+        .collect();
 
     Json(json!({ "object": "list", "data": data })).into_response()
 }
@@ -297,10 +414,27 @@ async fn run_inference(
     let candidates = resolve_candidates(&st.db, &requested_model);
 
     if candidates.is_empty() {
-        let err_msg = format!(
-            "No enabled account or fallback route available for model '{requested_model}'. Add an account in the Dark Holo UI at {}",
-            st.config.base_url()
-        );
+        let (pid, resolved_m) = parse_provider_model(&requested_model);
+        let canonical = format!("{}/{}", pid.as_str(), resolved_m);
+        let is_disabled = !st.db.is_model_enabled(requested_model.trim())
+            || !st.db.is_model_enabled(&canonical);
+        let (status_code, err_msg) = if is_disabled {
+            (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "Model '{requested_model}' is disabled in route-rs Models settings. Enable it in the Dark Holo UI at {}",
+                    st.config.base_url()
+                ),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "No enabled account or fallback route available for model '{requested_model}'. Add an account in the Dark Holo UI at {}",
+                    st.config.base_url()
+                ),
+            )
+        };
         st.logs.record(RequestLog {
             id: Uuid::new_v4().to_string(),
             ts: Utc::now().timestamp_millis(),
@@ -312,7 +446,7 @@ async fn run_inference(
             account_id: None,
             account_label: None,
             proxy_used: None,
-            status: 503,
+            status: status_code.as_u16() as i32,
             stream: canon.stream,
             latency_ms: started.elapsed().as_millis() as i64,
             ttft_ms: None,
@@ -322,7 +456,7 @@ async fn run_inference(
             request_body: req_body_str,
             response_body: None,
         });
-        return error_response(client_fmt, StatusCode::SERVICE_UNAVAILABLE, &err_msg);
+        return error_response(client_fmt, status_code, &err_msg);
     }
 
     let mut last_err = String::from("All upstream candidates failed");
@@ -792,6 +926,141 @@ async fn api_delete_key(
         return r;
     }
     match st.db.delete_gateway_key(&id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let models = collect_managed_models(&st).await;
+    let total = models.len();
+    let enabled = models.iter().filter(|m| m.enabled).count();
+    let shown_in_inference = models.iter().filter(|m| m.shown_in_inference).count();
+    Json(json!({
+        "summary": {
+            "total": total,
+            "enabled": enabled,
+            "shown_in_inference": shown_in_inference,
+        },
+        "models": models,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ToggleModelsReq {
+    id: Option<String>,
+    ids: Option<Vec<String>>,
+    enabled: bool,
+}
+
+async fn api_toggle_models(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ToggleModelsReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let mut targets = Vec::new();
+    if let Some(single) = req.id {
+        let t = single.trim().to_string();
+        if !t.is_empty() {
+            targets.push(t);
+        }
+    }
+    if let Some(many) = req.ids {
+        for s in many {
+            let t = s.trim().to_string();
+            if !t.is_empty() {
+                targets.push(t);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "id or ids is required" })),
+        )
+            .into_response();
+    }
+    let res = if targets.len() == 1 {
+        st.db.set_model_enabled(&targets[0], req.enabled)
+    } else {
+        st.db.set_models_enabled_bulk(&targets, req.enabled)
+    };
+    match res {
+        Ok(_) => Json(json!({ "ok": true, "count": targets.len(), "enabled": req.enabled }))
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddCustomModelReq {
+    provider: String,
+    model_id: String,
+    name: Option<String>,
+}
+
+async fn api_add_custom_model(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddCustomModelReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    let Some(pid) = ProviderId::parse(&req.provider) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Unsupported provider '{}'", req.provider) })),
+        )
+            .into_response();
+    };
+    let mid = req.model_id.trim();
+    if mid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "model_id is required" })),
+        )
+            .into_response();
+    }
+    match st.db.upsert_custom_model(pid.as_str(), mid, req.name.as_deref()) {
+        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteCustomModelQuery {
+    id: String,
+}
+
+async fn api_delete_custom_model(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DeleteCustomModelQuery>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st.config, &headers) {
+        return r;
+    }
+    match st.db.delete_custom_model(q.id.trim()) {
         Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

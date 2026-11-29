@@ -69,11 +69,18 @@ pub struct DispatchCandidate {
 }
 
 /// Resolve an incoming `model` string into an ordered list of `(provider, model, account)`
-/// candidates, expanding any configured fallback route aliases and skipping accounts in cooldown.
+/// candidates, expanding any configured fallback route aliases and skipping accounts in cooldown
+/// or models disabled in `model_visibility`.
 pub fn resolve_candidates(db: &Db, requested_model: &str) -> Vec<DispatchCandidate> {
-    let target_specs: Vec<String> = match db.get_route(requested_model).ok().flatten() {
+    let trimmed_req = requested_model.trim();
+    let route_opt = db.get_route(trimmed_req).ok().flatten();
+    if route_opt.is_some() && !db.is_model_enabled(trimmed_req) {
+        return Vec::new();
+    }
+
+    let target_specs: Vec<String> = match route_opt {
         Some(route) if !route.targets.is_empty() => route.targets,
-        _ => vec![requested_model.to_string()],
+        _ => vec![trimmed_req.to_string()],
     };
 
     let now = Utc::now().timestamp();
@@ -82,6 +89,10 @@ pub fn resolve_candidates(db: &Db, requested_model: &str) -> Vec<DispatchCandida
 
     for spec in target_specs {
         let (pid, model) = parse_provider_model(&spec);
+        let canonical_id = format!("{}/{}", pid.as_str(), model);
+        if !db.is_model_enabled(&canonical_id) {
+            continue;
+        }
         if pid == ProviderId::OpencodeFree && !db.get_opencode_free_enabled() {
             continue;
         }

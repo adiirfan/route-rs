@@ -1,5 +1,6 @@
 //! Bundled SQLite persistence for accounts, routes/combos, request logs, and settings.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -114,6 +115,15 @@ pub struct GatewayKey {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub request_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomModel {
+    pub full_id: String,
+    pub provider: String,
+    pub model_id: String,
+    pub name: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -268,6 +278,20 @@ impl Db {
                 created_at INTEGER NOT NULL,
                 last_used_at INTEGER,
                 request_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS model_visibility (
+                model_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_models (
+                full_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );
             "#,
         )?;
@@ -848,6 +872,124 @@ impl Db {
         }
         Ok(None)
     }
+
+    pub fn get_disabled_models(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT model_id FROM model_visibility WHERE enabled = 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Ok(set)
+    }
+
+    pub fn is_model_enabled(&self, full_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT enabled FROM model_visibility WHERE model_id = ?1",
+            params![full_id],
+            |r| r.get::<_, i32>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|v| v != 0)
+        .unwrap_or(true)
+    }
+
+    pub fn set_model_enabled(&self, full_id: &str, enabled: bool) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO model_visibility (model_id, enabled, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(model_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at",
+            params![full_id, if enabled { 1 } else { 0 }, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_models_enabled_bulk(&self, full_ids: &[String], enabled: bool) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO model_visibility (model_id, enabled, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(model_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at",
+            )?;
+            let flag = if enabled { 1 } else { 0 };
+            for id in full_ids {
+                let t = id.trim();
+                if !t.is_empty() {
+                    stmt.execute(params![t, flag, now])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_custom_models(&self) -> Result<Vec<CustomModel>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT full_id, provider, model_id, name, created_at
+             FROM custom_models
+             ORDER BY provider ASC, model_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CustomModel {
+                full_id: row.get(0)?,
+                provider: row.get(1)?,
+                model_id: row.get(2)?,
+                name: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_custom_model(
+        &self,
+        provider: &str,
+        model_id: &str,
+        name: Option<&str>,
+    ) -> Result<CustomModel> {
+        let now = Utc::now().timestamp();
+        let prov = provider.trim().to_string();
+        let mid = model_id.trim().to_string();
+        let full_id = format!("{prov}/{mid}");
+        let display = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| mid.clone());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO custom_models (full_id, provider, model_id, name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(full_id) DO UPDATE SET name=excluded.name",
+            params![full_id, prov, mid, display, now],
+        )?;
+        Ok(CustomModel {
+            full_id,
+            provider: prov,
+            model_id: mid,
+            name: display,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_custom_model(&self, full_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM custom_models WHERE full_id = ?1", params![full_id])?;
+        let _ = conn.execute("DELETE FROM model_visibility WHERE model_id = ?1", params![full_id]);
+        Ok(n > 0)
+    }
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -995,6 +1137,38 @@ mod tests {
         assert!(db.verify_gateway_key("rr-sk-custom-secret").unwrap().is_some());
         assert!(db.delete_gateway_key(&custom.id).unwrap());
         assert!(db.verify_gateway_key("rr-sk-custom-secret").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_model_visibility_and_custom_models() {
+        let dir = std::env::temp_dir().join(format!("route_rs_models_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("state.db")).unwrap();
+
+        assert!(db.is_model_enabled("opencode-free/big-pickle"));
+        db.set_model_enabled("opencode-free/big-pickle", false).unwrap();
+        assert!(!db.is_model_enabled("opencode-free/big-pickle"));
+        assert!(db.get_disabled_models().unwrap().contains("opencode-free/big-pickle"));
+
+        db.set_models_enabled_bulk(
+            &[
+                "opencode-free/big-pickle".into(),
+                "claude/claude-sonnet-4-6".into(),
+            ],
+            true,
+        )
+        .unwrap();
+        assert!(db.is_model_enabled("opencode-free/big-pickle"));
+        assert!(db.is_model_enabled("claude/claude-sonnet-4-6"));
+
+        let cm = db
+            .upsert_custom_model("openrouter", "meta-llama/llama-4-maverick", Some("Llama 4 Maverick"))
+            .unwrap();
+        assert_eq!(cm.full_id, "openrouter/meta-llama/llama-4-maverick");
+        assert_eq!(db.list_custom_models().unwrap().len(), 1);
+        assert!(db.delete_custom_model(&cm.full_id).unwrap());
+        assert!(db.list_custom_models().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
     }

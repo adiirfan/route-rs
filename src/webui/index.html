@@ -127,6 +127,7 @@
 
 <nav>
   <button class="active" data-tab="overview">Overview</button>
+  <button data-tab="models">Models</button>
   <button data-tab="keys">API Keys</button>
   <button data-tab="providers">Providers &amp; OAuth</button>
   <button data-tab="routes">Fallback Routes</button>
@@ -165,6 +166,77 @@
       </table>
       </div>
     </div>
+  </section>
+
+  <!-- MODELS CATALOG & VISIBILITY -->
+  <section id="tab-models" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h3 style="border:none;margin:0;padding:0">Inference Model Catalog (/v1/models)</h3>
+        <div class="row" style="gap:6px">
+          <span class="pill ok" id="modShownPill">0 SHOWN</span>
+          <span class="pill holo" id="modTotalPill">0 TOTAL</span>
+        </div>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:10px">
+        Enable or disable which models are exposed in <code>/v1/models</code> and accepted by inference endpoints. Disabled models return HTTP 403.
+      </div>
+      <div class="row">
+        <div class="col"><label>Search</label><input id="modSearch" placeholder="Filter by model ID or name..." oninput="renderModels()"></div>
+        <div class="col" style="max-width:220px">
+          <label>Provider</label>
+          <select id="modProviderFilter" onchange="renderModels()">
+            <option value="">All Providers</option>
+            <option value="fallback">Fallback Routes</option>
+            <option value="opencode-free">OpenCode Free</option>
+            <option value="local-llm">llama.cpp / Local</option>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex (OpenAI)</option>
+            <option value="antigravity">Antigravity (Google)</option>
+            <option value="command-code">Command Code</option>
+            <option value="opencode-go">OpenCode Go</option>
+            <option value="openrouter">OpenRouter</option>
+          </select>
+        </div>
+        <div class="col" style="max-width:200px">
+          <label>Status</label>
+          <select id="modStatusFilter" onchange="renderModels()">
+            <option value="">All Models</option>
+            <option value="shown">Shown in /v1/models</option>
+            <option value="enabled">Enabled</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px;gap:6px">
+        <button class="btn sm primary" onclick="bulkToggleFilteredModels(true)">Enable Filtered</button>
+        <button class="btn sm danger" onclick="bulkToggleFilteredModels(false)">Disable Filtered</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Add Custom Model</h3>
+      <div class="row">
+        <div class="col" style="max-width:220px">
+          <label>Provider</label>
+          <select id="customModProvider">
+            <option value="openrouter">OpenRouter</option>
+            <option value="local-llm">llama.cpp / Local</option>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="command-code">Command Code</option>
+            <option value="opencode-go">OpenCode Go</option>
+            <option value="opencode-free">OpenCode Free</option>
+          </select>
+        </div>
+        <div class="col"><label>Model ID</label><input id="customModId" placeholder="e.g. meta-llama/llama-4-maverick"></div>
+        <div class="col"><label>Display Name (optional)</label><input id="customModName" placeholder="e.g. Llama 4 Maverick"></div>
+        <div style="padding-top:18px"><button class="btn primary" onclick="addCustomModel()">Add Model</button></div>
+      </div>
+    </div>
+
+    <div id="modelsContainer"><div class="card" style="color:var(--muted)">Loading models...</div></div>
   </section>
 
   <!-- GATEWAY API KEYS -->
@@ -340,7 +412,10 @@
     <div class="card">
       <h3>Quick Inference Test</h3>
       <div class="row">
-        <div class="col" style="max-width:300px"><label>Model / Alias</label><input id="testModel" value="opencode-free/big-pickle"></div>
+        <div class="col" style="max-width:340px">
+          <label>Model / Alias (from available inference models)</label>
+          <select id="testModel"><option value="">Loading available models...</option></select>
+        </div>
         <div class="col"><label>Prompt</label><input id="testPrompt" value="Say hello in 5 words."></div>
         <div style="padding-top:18px"><button class="btn primary" onclick="runQuickTest()">Send</button></div>
       </div>
@@ -401,6 +476,8 @@ let cliApiKeySet = false;
 let activeApiKey = null;
 let keysCache = [];
 let revealedKeys = new Set();
+let modelsCache = [];
+let modelsSummary = { total: 0, enabled: 0, shown_in_inference: 0 };
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -442,8 +519,10 @@ async function api(path, opts = {}) {
 }
 
 function switchTab(tabId) {
+  if (!document.getElementById('tab-' + tabId)) return;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + tabId));
+  try { history.replaceState(null, '', '#' + tabId); } catch {}
 }
 
 document.querySelectorAll('nav button').forEach(btn => {
@@ -628,6 +707,206 @@ async function toggleRequireApiKey() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
+const PROVIDER_ORDER = [
+  'fallback', 'opencode-free', 'local-llm', 'claude', 'codex',
+  'antigravity', 'command-code', 'opencode-go', 'openrouter'
+];
+
+function fmtCtx(n) {
+  if (!n) return '';
+  return n >= 1_000_000 ? (n / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M' : Math.round(n / 1000) + 'K';
+}
+
+function getFilteredModels() {
+  const q = (document.getElementById('modSearch')?.value || '').trim().toLowerCase();
+  const pf = document.getElementById('modProviderFilter')?.value || '';
+  const sf = document.getElementById('modStatusFilter')?.value || '';
+  return modelsCache.filter(m => {
+    if (pf && m.provider !== pf) return false;
+    if (sf === 'shown' && !m.shown_in_inference) return false;
+    if (sf === 'enabled' && !m.enabled) return false;
+    if (sf === 'disabled' && m.enabled) return false;
+    if (q && !(m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q) || m.provider.toLowerCase().includes(q))) return false;
+    return true;
+  });
+}
+
+async function loadModels() {
+  const res = await api('/api/models');
+  modelsCache = res.models || [];
+  modelsSummary = res.summary || { total: modelsCache.length, enabled: 0, shown_in_inference: 0 };
+  const sp = document.getElementById('modShownPill');
+  const tp = document.getElementById('modTotalPill');
+  if (sp) sp.textContent = `${modelsSummary.shown_in_inference} SHOWN IN /V1/MODELS`;
+  if (tp) tp.textContent = `${modelsSummary.enabled} / ${modelsSummary.total} ENABLED`;
+  renderModels();
+  syncTestModelDropdown();
+}
+
+function renderModels() {
+  const box = document.getElementById('modelsContainer');
+  if (!box) return;
+  const list = getFilteredModels();
+  if (!list.length) {
+    box.innerHTML = '<div class="card" style="color:var(--muted)">No models match the current filter.</div>';
+    return;
+  }
+
+  const groups = new Map();
+  for (const m of list) {
+    if (!groups.has(m.provider)) {
+      groups.set(m.provider, { provider: m.provider, name: m.provider_name, ready: m.provider_ready, items: [] });
+    }
+    groups.get(m.provider).items.push(m);
+  }
+  const sorted = [...groups.values()].sort((a, b) => {
+    if (a.ready !== b.ready) return a.ready ? -1 : 1;
+    const ia = PROVIDER_ORDER.indexOf(a.provider);
+    const ib = PROVIDER_ORDER.indexOf(b.provider);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  box.innerHTML = sorted.map(g => {
+    const enCount = g.items.filter(x => x.enabled).length;
+    const readyPill = g.ready
+      ? '<span class="pill ok">READY</span>'
+      : '<span class="pill" style="color:var(--muted)">NEEDS ACCOUNT</span>';
+    const itemsHtml = g.items.map(m => {
+      const statusPill = !m.enabled
+        ? '<span class="pill warn">DISABLED</span>'
+        : m.shown_in_inference
+          ? '<span class="pill ok">SHOWN</span>'
+          : '<span class="pill" style="color:var(--muted)">ENABLED (HIDDEN)</span>';
+      const ctxBadge = m.context_length ? `<span class="pill">${fmtCtx(m.context_length)}</span>` : '';
+      const srcBadge = m.is_custom ? '<span class="pill holo">CUSTOM</span>' : (m.source === 'local' ? '<span class="pill holo">LIVE</span>' : '');
+      const encId = encodeURIComponent(m.id);
+      return `<div style="border:1px solid var(--border);background:${m.enabled ? '#0f0f0f' : '#0b0b0b'};opacity:${m.enabled ? '1' : '0.72'};padding:10px 12px;margin-bottom:8px">
+        <div class="row" style="justify-content:space-between;margin-bottom:6px">
+          <div class="row" style="gap:6px">
+            <strong style="font-size:13px">${esc(m.name)}</strong>
+            ${statusPill}${ctxBadge}${srcBadge}
+          </div>
+          <div class="row" style="gap:6px">
+            <button class="btn sm ${m.enabled ? '' : 'primary'}" onclick="toggleModel(decodeURIComponent('${encId}'), ${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn sm" onclick="copyText(decodeURIComponent('${encId}'), 'Copied model ID')">Copy</button>
+            ${m.shown_in_inference ? `<button class="btn sm" onclick="testModelFromCatalog(decodeURIComponent('${encId}'))">Test</button>` : ''}
+            ${m.is_custom ? `<button class="btn sm danger" onclick="delCustomModel(decodeURIComponent('${encId}'))">Del</button>` : ''}
+          </div>
+        </div>
+        <div style="font-family:var(--mono);font-size:11px;color:#cbe8f5;overflow-x:auto;white-space:nowrap">${esc(m.id)}</div>
+      </div>`;
+    }).join('');
+
+    return `<div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;border-bottom:1px solid var(--border);padding-bottom:8px">
+        <div class="row" style="gap:8px">
+          <strong style="color:var(--holo);font-size:12px;text-transform:uppercase;letter-spacing:1px">${esc(g.name)}</strong>
+          ${readyPill}
+          <span style="color:var(--muted);font-family:var(--mono);font-size:11px">${enCount}/${g.items.length} enabled</span>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="btn sm" onclick="bulkToggleProviderModels('${esc(g.provider)}', true)">All On</button>
+          <button class="btn sm" onclick="bulkToggleProviderModels('${esc(g.provider)}', false)">All Off</button>
+        </div>
+      </div>
+      ${itemsHtml}
+    </div>`;
+  }).join('');
+}
+
+function syncTestModelDropdown(preferredId = null) {
+  const sel = document.getElementById('testModel');
+  if (!sel) return;
+  const prev = preferredId || sel.value;
+  const available = modelsCache.filter(m => m.shown_in_inference);
+  if (!available.length) {
+    sel.innerHTML = '<option value="">(No models available — enable models in Models tab)</option>';
+    return;
+  }
+
+  const groups = new Map();
+  for (const m of available) {
+    if (!groups.has(m.provider)) groups.set(m.provider, { name: m.provider_name, items: [] });
+    groups.get(m.provider).items.push(m);
+  }
+  const sorted = [...groups.entries()].sort((a, b) => {
+    const ia = PROVIDER_ORDER.indexOf(a[0]);
+    const ib = PROVIDER_ORDER.indexOf(b[0]);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  sel.innerHTML = sorted.map(([, g]) =>
+    `<optgroup label="${esc(g.name)}">` +
+    g.items.map(m => `<option value="${esc(m.id)}">${esc(m.id)} — ${esc(m.name)}</option>`).join('') +
+    `</optgroup>`
+  ).join('');
+
+  if (prev && available.some(m => m.id === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = available[0].id;
+  }
+}
+
+function testModelFromCatalog(id) {
+  syncTestModelDropdown(id);
+  switchTab('logs');
+  toast('Selected ' + id + ' for Quick Test');
+}
+
+async function toggleModel(id, enabled) {
+  try {
+    await api('/api/models/toggle', { method: 'POST', body: JSON.stringify({ id, enabled }) });
+    await loadModels();
+    toast((enabled ? 'Enabled ' : 'Disabled ') + id);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function bulkToggleFilteredModels(enabled) {
+  const ids = getFilteredModels().map(m => m.id);
+  if (!ids.length) return toast('No models in current filter');
+  try {
+    await api('/api/models/toggle', { method: 'POST', body: JSON.stringify({ ids, enabled }) });
+    await loadModels();
+    toast((enabled ? 'Enabled ' : 'Disabled ') + ids.length + ' model(s)');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function bulkToggleProviderModels(provider, enabled) {
+  const ids = modelsCache.filter(m => m.provider === provider).map(m => m.id);
+  if (!ids.length) return;
+  try {
+    await api('/api/models/toggle', { method: 'POST', body: JSON.stringify({ ids, enabled }) });
+    await loadModels();
+    toast((enabled ? 'Enabled all ' : 'Disabled all ') + provider + ' models');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function addCustomModel() {
+  try {
+    const provider = document.getElementById('customModProvider').value;
+    const model_id = document.getElementById('customModId').value.trim();
+    const name = document.getElementById('customModName').value.trim();
+    if (!model_id) return toast('Enter a model ID first');
+    const created = await api('/api/models/custom', {
+      method: 'POST',
+      body: JSON.stringify({ provider, model_id, name: name || null })
+    });
+    document.getElementById('customModId').value = '';
+    document.getElementById('customModName').value = '';
+    toast('Added model: ' + created.full_id);
+    await loadModels();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function delCustomModel(id) {
+  try {
+    await api('/api/models/custom?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('Removed custom model: ' + id);
+    await loadModels();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
 function renderOpencodeFreeToggle() {
   const pill = document.getElementById('ocFreePill');
   const btn = document.getElementById('ocFreeBtn');
@@ -645,6 +924,7 @@ async function toggleOpencodeFree() {
     });
     opencodeFreeEnabled = res.opencode_free_enabled !== false;
     renderOpencodeFreeToggle();
+    loadModels().catch(()=>{});
     toast('OpenCode Free ' + (opencodeFreeEnabled ? 'enabled' : 'disabled'));
   } catch (e) { toast('Error: ' + e.message); }
 }
@@ -737,6 +1017,7 @@ async function addAccount() {
     document.getElementById('addToken').value = '';
     toast('Account saved');
     loadAccounts();
+    loadModels().catch(()=>{});
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -750,6 +1031,7 @@ async function testAccount(id) {
 async function toggleAccount(id, enabled) {
   await api('/api/accounts/' + id, { method: 'PATCH', body: JSON.stringify({ enabled }) });
   loadAccounts();
+  loadModels().catch(()=>{});
 }
 async function clearCd(id) {
   await api('/api/accounts/' + id + '/clear-cooldown', { method: 'POST' });
@@ -759,6 +1041,7 @@ async function delAccount(id) {
   await api('/api/accounts/' + id, { method: 'DELETE' });
   toast('Account removed');
   loadAccounts();
+  loadModels().catch(()=>{});
 }
 
 async function loadRoutes() {
@@ -782,11 +1065,13 @@ async function saveRoute() {
     await api('/api/routes', { method: 'POST', body: JSON.stringify({ alias, targets }) });
     toast('Route saved: ' + alias);
     loadRoutes();
+    loadModels().catch(()=>{});
   } catch (e) { toast('Error: ' + e.message); }
 }
 async function delRoute(alias) {
   await api('/api/routes/' + alias, { method: 'DELETE' });
   loadRoutes();
+  loadModels().catch(()=>{});
 }
 
 async function loadLocal() {
@@ -899,7 +1184,13 @@ async function inspectLog(id) {
 }
 
 async function runQuickTest() {
+  const model = (document.getElementById('testModel').value || '').trim();
   const out = document.getElementById('testOutput');
+  if (!model) {
+    out.style.display = 'block';
+    out.textContent = 'No available model selected. Enable at least one model in the Models tab.';
+    return;
+  }
   out.style.display = 'block';
   out.textContent = 'Sending request...';
   try {
@@ -908,7 +1199,7 @@ async function runQuickTest() {
       method: 'POST',
       headers: hdrs,
       body: JSON.stringify({
-        model: document.getElementById('testModel').value.trim(),
+        model,
         messages: [{ role: 'user', content: document.getElementById('testPrompt').value }],
         stream: false
       })
@@ -951,6 +1242,7 @@ window.addEventListener('message', ev => {
 
 function refreshAll() {
   loadInfoAndStats().catch(()=>{});
+  loadModels().catch(()=>{});
   loadKeys().catch(()=>{});
   loadAccounts().catch(()=>{});
   loadRoutes().catch(()=>{});
@@ -958,6 +1250,9 @@ function refreshAll() {
   loadLogs().catch(()=>{});
 }
 
+if (location.hash && location.hash.length > 1) {
+  switchTab(location.hash.slice(1));
+}
 refreshAll();
 connectLogStream();
 </script>
