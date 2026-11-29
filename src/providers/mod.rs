@@ -20,6 +20,9 @@ use crate::translator::{
     to_openai_responses,
 };
 
+const CODEX_CLIENT_VERSION: &str = "1.0.0";
+const CODEX_USER_AGENT: &str = "codex_cli_rs/1.0.0 (Linux; x86_64)";
+
 pub struct UpstreamDispatch {
     pub response: Response,
     pub upstream_format: WireFormat,
@@ -103,7 +106,7 @@ pub async fn dispatch_to_provider(
                 .header("Accept", "text/event-stream")
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .header("originator", "codex_cli_rs")
-                .header("User-Agent", "codex_cli_rs/0.120.0 (Linux; x86_64)");
+                .header("User-Agent", CODEX_USER_AGENT);
             if let Some(ws) = extra.get("workspaceId").and_then(|v| v.as_str())
                 && !ws.is_empty()
             {
@@ -453,9 +456,12 @@ pub async fn probe_account(
         }
         ProviderId::Codex => {
             client
-                .get("https://chatgpt.com/backend-api/codex/models?client_version=0.120.0")
+                .get(format!(
+                    "https://chatgpt.com/backend-api/codex/models?client_version={CODEX_CLIENT_VERSION}"
+                ))
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .header("originator", "codex_cli_rs")
+                .header("User-Agent", CODEX_USER_AGENT)
                 .send()
                 .await?
         }
@@ -549,11 +555,14 @@ pub async fn fetch_provider_models(
         ProviderId::Codex => {
             let acct = account.ok_or_else(|| anyhow!("No enabled Codex account configured"))?;
             let extra = acct.extra_value();
+            let url = format!(
+                "https://chatgpt.com/backend-api/codex/models?client_version={CODEX_CLIENT_VERSION}"
+            );
             let mut rb = client
-                .get("https://chatgpt.com/backend-api/codex/models?client_version=0.120.0")
+                .get(&url)
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .header("originator", "codex_cli_rs")
-                .header("User-Agent", "codex_cli_rs/0.120.0 (Linux; x86_64)");
+                .header("User-Agent", CODEX_USER_AGENT);
             if let Some(ws) = extra.get("workspaceId").and_then(|v| v.as_str())
                 && !ws.is_empty()
             {
@@ -572,10 +581,10 @@ pub async fn fetch_provider_models(
             }
             // Retry without chatgpt-account-id header if workspace-scoped query returned empty.
             client
-                .get("https://chatgpt.com/backend-api/codex/models?client_version=0.120.0")
+                .get(&url)
                 .header("Authorization", format!("Bearer {}", acct.access_token))
                 .header("originator", "codex_cli_rs")
-                .header("User-Agent", "codex_cli_rs/0.120.0 (Linux; x86_64)")
+                .header("User-Agent", CODEX_USER_AGENT)
                 .send()
                 .await
                 .context("codex fetch models retry")?

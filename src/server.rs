@@ -348,10 +348,29 @@ async fn collect_managed_models(st: &AppState) -> Vec<ManagedModelItem> {
                     created: sm.synced_at,
                 });
             }
+            if *pid == ProviderId::LocalLlm {
+                let full_id = "local-llm/local".to_string();
+                if seen.insert(full_id.clone()) {
+                    let enabled = !disabled.contains(&full_id);
+                    items.push(ManagedModelItem {
+                        id: full_id,
+                        provider: "local-llm".into(),
+                        provider_name: pid.display_name().into(),
+                        model_id: "local".into(),
+                        name: "Active llama.cpp / Local Model".into(),
+                        context_length: Some(32_768),
+                        enabled,
+                        provider_ready: ready,
+                        shown_in_inference: enabled && ready,
+                        is_custom: false,
+                        source: "catalog".into(),
+                        created: now,
+                    });
+                }
+            }
+            continue;
         }
 
-        // Also merge any built-in catalog models not already present in the live synced set,
-        // so partial upstream responses (e.g. Codex gating) never drop known working models.
         for m in static_models_for(*pid) {
             let full_id = format!("{}/{}", pid.as_str(), m.id);
             if !seen.insert(full_id.clone()) {
