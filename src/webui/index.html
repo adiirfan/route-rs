@@ -21,30 +21,32 @@
     --sans: Roboto, "Segoe UI", system-ui, -apple-system, sans-serif;
   }
   * { box-sizing: border-box; }
-  html, body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; }
+  html, body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; overflow-x:hidden; max-width:100vw; }
   header {
-    display:flex; align-items:center; justify-content:space-between; gap:12px;
-    padding:12px 18px; background:#090909; border-bottom:2px solid var(--holo);
+    display:flex; align-items:center; justify-content:space-between; gap:8px;
+    padding:10px 14px; background:#090909; border-bottom:2px solid var(--holo);
     position:sticky; top:0; z-index:20;
   }
-  .brand { display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:0.6px; font-size:16px; }
-  .brand .dot { width:10px; height:10px; background:var(--holo); box-shadow:0 0 8px var(--holo); }
-  .brand span.sub { color:var(--muted); font-weight:400; font-size:12px; font-family:var(--mono); }
+  .brand { display:flex; align-items:center; gap:8px; font-weight:700; letter-spacing:0.6px; font-size:15px; white-space:nowrap; min-width:0; }
+  .brand .dot { width:10px; height:10px; flex-shrink:0; background:var(--holo); box-shadow:0 0 8px var(--holo); }
+  .brand span.sub { color:var(--muted); font-weight:400; font-size:11px; font-family:var(--mono); overflow:hidden; text-overflow:ellipsis; }
+  header .row { flex-wrap:nowrap; gap:6px; flex-shrink:0; }
   nav {
     display:flex; overflow-x:auto; background:#101010; border-bottom:1px solid var(--border);
-    padding:0 12px;
+    padding:0 8px; scrollbar-width:none;
   }
+  nav::-webkit-scrollbar { display:none; }
   nav button {
-    background:none; border:none; color:var(--muted); padding:12px 16px; cursor:pointer;
-    font-size:12px; font-weight:700; letter-spacing:1px; text-transform:uppercase;
-    border-bottom:3px solid transparent; white-space:nowrap;
+    background:none; border:none; color:var(--muted); padding:11px 14px; cursor:pointer;
+    font-size:11px; font-weight:700; letter-spacing:0.9px; text-transform:uppercase;
+    border-bottom:3px solid transparent; white-space:nowrap; flex-shrink:0;
   }
   nav button:hover { color:var(--text); }
   nav button.active { color:var(--holo); border-bottom-color:var(--holo); }
-  main { max-width:1180px; margin:0 auto; padding:18px; }
+  main { max-width:1180px; margin:0 auto; padding:14px; }
   .tab { display:none; }
   .tab.active { display:block; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(145px, 1fr)); gap:10px; margin-bottom:14px; }
   .card {
     background:var(--surface); border:1px solid var(--border); padding:14px 16px; margin-bottom:14px;
   }
@@ -148,10 +150,12 @@
 
     <div class="card">
       <h3>Usage by Provider</h3>
+      <div style="overflow-x:auto">
       <table>
         <thead><tr><th>Provider</th><th>Requests</th><th>Errors</th><th>Input Tokens</th><th>Output Tokens</th><th>Avg Latency</th></tr></thead>
         <tbody id="provStatsBody"><tr><td colspan="6" style="color:var(--muted)">No traffic recorded yet.</td></tr></tbody>
       </table>
+      </div>
     </div>
   </section>
 
