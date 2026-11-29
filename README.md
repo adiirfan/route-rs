@@ -1,17 +1,24 @@
 # route-rs
 
-Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark Holo Web UI**, OAuth2 PKCE subscription login, local `llama.cpp` support, per-account HTTP/SOCKS5 proxies, automatic fallback chains, and SQLite + JSONL logging.
+Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark Holo Web UI**, OAuth2 PKCE subscription login, Gateway API key protection, per-model catalog controls, local `llama.cpp` support, per-account HTTP/SOCKS5 proxies, automatic fallback chains, and SQLite + JSONL logging.
 
 ## Features
 
-- **7 Focused Providers**:
+- **8 Focused Providers**:
   - **Claude** (OAuth2 PKCE subscription login, `claude setup-token`, or Anthropic API key)
   - **Codex / OpenAI** (OAuth2 PKCE with loopback `:1455` + paste-URL fallback, Responses API)
   - **Antigravity / Google** (Google OAuth2 PKCE + `loadCodeAssist` project discovery)
   - **Command Code** (`api.commandcode.ai/provider/v1/chat/completions`)
   - **OpenCode Go** (`opencode.ai/zen/go/v1`, auto-routing OpenAI & Claude target models)
+  - **OpenCode Free** (zero-setup built-in provider, enabled by default with a settings toggle)
   - **OpenRouter** (`openrouter.ai/api/v1`)
   - **`llama.cpp` / Local LLM** (proxies `llama-server`, Ollama, or LM Studio + optional managed `llama-server` launcher)
+- **Gateway API Key Protection**:
+  - Auto-generates a secure `rr-sk-...` default key on first boot so `/v1/*` inference endpoints are protected out of the box (`Authorization: Bearer <key>`, `x-api-key: <key>`, or `x-goog-api-key: <key>`).
+  - Manage multiple keys (create, copy, reveal, disable/enable, delete, usage counts) or toggle protection in the **API Keys** tab.
+- **Model Catalog & Visibility Control**:
+  - Dedicated **Models** tab to search, filter, and enable/disable individual models or whole providers exposed in `/v1/models` and accepted by inference (disabled models return `HTTP 403`).
+  - Add custom models to any provider and test any active model directly from the **Quick Inference Test** dropdown.
 - **Universal Inference Endpoints**:
   - `POST /v1/chat/completions` (OpenAI Chat — Cursor, Cline, OpenCode, SDKs)
   - `POST /v1/messages` (Anthropic Messages — Claude Code)
