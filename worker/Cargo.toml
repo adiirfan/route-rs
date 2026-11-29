@@ -27,5 +27,4 @@ getrandom = { version = "0.2", features = ["js"] }
 [profile.release]
 opt-level = "s"
 lto = true
-strip = true
 codegen-units = 1
