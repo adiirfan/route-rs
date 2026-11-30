@@ -272,37 +272,6 @@ pub struct OAuthPending {
     pub created_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LocalLlmConfig {
-    pub base_url: String,
-    pub api_key: String,
-    pub binary_path: String,
-    pub model_path: String,
-    pub host: String,
-    pub port: u16,
-    pub ctx_size: u32,
-    pub gpu_layers: i32,
-    pub extra_args: String,
-    pub auto_start: bool,
-}
-
-impl Default for LocalLlmConfig {
-    fn default() -> Self {
-        Self {
-            base_url: String::new(),
-            api_key: String::new(),
-            binary_path: "(managed disabled on Cloudflare Workers)".into(),
-            model_path: String::new(),
-            host: "127.0.0.1".into(),
-            port: 8080,
-            ctx_size: 8192,
-            gpu_layers: -1,
-            extra_args: String::new(),
-            auto_start: false,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct StatsSummary {
     pub total_requests: i64,
@@ -439,20 +408,6 @@ impl Store {
 
     pub async fn set_last_model_sync(&self, ts: i64) -> Result<()> {
         self.set_setting("last_model_sync", &ts.to_string()).await
-    }
-
-    pub async fn get_local_llm_config(&self) -> LocalLlmConfig {
-        self.get_setting("local_llm_config")
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    pub async fn set_local_llm_config(&self, cfg: &LocalLlmConfig) -> Result<()> {
-        let json = serde_json::to_string(cfg).unwrap_or_else(|_| "{}".into());
-        self.set_setting("local_llm_config", &json).await
     }
 
     // ---- Admin Password & Sessions ----
@@ -1053,6 +1008,59 @@ impl Store {
             self.db.batch(batch).await?;
         }
         Ok(count)
+    }
+
+    /// Replaces every synced model of [provider] with [models] given as (full id, model id, name, context length):
+    /// for custom servers, whose full ids carry the server name.
+    pub async fn replace_synced_models_full(
+        &self,
+        provider: &str,
+        models: &[(String, String, String, Option<u32>)],
+    ) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let mut count = 0usize;
+        let mut batch = vec![
+            self.db
+                .prepare("DELETE FROM synced_models WHERE provider = ?1")
+                .bind(&[jv_str(provider)])?,
+        ];
+        for (full_id, mid, name, ctx) in models {
+            if mid.trim().is_empty() {
+                continue;
+            }
+            batch.push(
+                self.db
+                    .prepare(
+                        "INSERT OR REPLACE INTO synced_models (full_id, provider, model_id, name, context_length, synced_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .bind(&[
+                        jv_str(full_id),
+                        jv_str(provider),
+                        jv_str(mid.trim()),
+                        jv_str(name),
+                        jv_opt_i64(ctx.map(i64::from)),
+                        jv_i64(now),
+                    ])?,
+            );
+            count += 1;
+            if batch.len() >= 100 {
+                let to_run = std::mem::take(&mut batch);
+                self.db.batch(to_run).await?;
+            }
+        }
+        if !batch.is_empty() {
+            self.db.batch(batch).await?;
+        }
+        Ok(count)
+    }
+
+    /// Whether a custom server lists this model (a synced model with this full id exists).
+    pub async fn synced_model_exists(&self, full_id: &str) -> bool {
+        match self.db.prepare("SELECT 1 AS enabled FROM synced_models WHERE full_id = ?1").bind(&[jv_str(full_id)]) {
+            Ok(stmt) => stmt.first::<EnabledOnly>(None).await.ok().flatten().is_some(),
+            Err(_) => false,
+        }
     }
 
     // ---- Logs & Stats ----

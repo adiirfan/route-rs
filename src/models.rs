@@ -12,7 +12,11 @@ pub enum ProviderId {
     OpencodeGo,
     OpencodeFree,
     Openrouter,
-    LocalLlm,
+    /// Your own OpenAI-compatible servers (Strata, llama.cpp, vLLM, Ollama, LM Studio...). Each account is one server;
+    /// its models are named `<server name>/<model>`.
+    OpenaiCompatible,
+    /// Your own Anthropic-compatible (Messages API) servers, named the same way.
+    AnthropicCompatible,
 }
 
 impl ProviderId {
@@ -24,7 +28,8 @@ impl ProviderId {
         ProviderId::OpencodeGo,
         ProviderId::OpencodeFree,
         ProviderId::Openrouter,
-        ProviderId::LocalLlm,
+        ProviderId::OpenaiCompatible,
+        ProviderId::AnthropicCompatible,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -36,7 +41,8 @@ impl ProviderId {
             ProviderId::OpencodeGo => "opencode-go",
             ProviderId::OpencodeFree => "opencode-free",
             ProviderId::Openrouter => "openrouter",
-            ProviderId::LocalLlm => "local-llm",
+            ProviderId::OpenaiCompatible => "openai-compatible",
+            ProviderId::AnthropicCompatible => "anthropic-compatible",
         }
     }
 
@@ -49,7 +55,8 @@ impl ProviderId {
             ProviderId::OpencodeGo => "OpenCode Go",
             ProviderId::OpencodeFree => "OpenCode Free (Zen)",
             ProviderId::Openrouter => "OpenRouter",
-            ProviderId::LocalLlm => "llama.cpp / Local LLM",
+            ProviderId::OpenaiCompatible => "OpenAI-Compatible Server",
+            ProviderId::AnthropicCompatible => "Anthropic-Compatible Server",
         }
     }
 
@@ -64,9 +71,8 @@ impl ProviderId {
                 Some(ProviderId::OpencodeFree)
             }
             "openrouter" | "or" => Some(ProviderId::Openrouter),
-            "local-llm" | "local" | "llama" | "llamacpp" | "llama.cpp" | "ollama" => {
-                Some(ProviderId::LocalLlm)
-            }
+            "openai-compatible" | "openai-compat" | "oai-compat" => Some(ProviderId::OpenaiCompatible),
+            "anthropic-compatible" | "anthropic-compat" => Some(ProviderId::AnthropicCompatible),
             _ => None,
         }
     }
@@ -84,7 +90,8 @@ impl ProviderId {
             ProviderId::OpencodeGo => "https://opencode.ai/zen/go/v1",
             ProviderId::OpencodeFree => "https://opencode.ai/inference/v1",
             ProviderId::Openrouter => "https://openrouter.ai/api/v1",
-            ProviderId::LocalLlm => "http://127.0.0.1:8080/v1",
+            // no default: every custom server has its own address
+            ProviderId::OpenaiCompatible | ProviderId::AnthropicCompatible => "",
         }
     }
 }
@@ -176,14 +183,16 @@ pub fn static_models_for(provider: ProviderId) -> Vec<ModelInfo> {
             m("deepseek/deepseek-r1", "DeepSeek R1 (OR)", "openai", 163_840),
             m("qwen/qwen3-coder:free", "Qwen3 Coder Free (OR)", "openai", 262_144),
         ],
-        ProviderId::LocalLlm => vec![m("local", "Active llama.cpp / Local Model", "openai", 32_768)],
+        // custom servers list their own models (fetched from each server)
+        ProviderId::OpenaiCompatible | ProviderId::AnthropicCompatible => vec![],
     }
 }
 
 /// Parse a target string into `(ProviderId, model_id)`.
 /// Supports explicit prefixes (`claude/claude-sonnet-4-6`, `cc/claude-opus-4-6`,
 /// `cx/gpt-5.4`, `agy/gemini-3-flash`, `cmd/gpt-5.4`, `opencode-go/glm-5.3`,
-/// `openrouter/anthropic/claude-sonnet-4`, `local/qwen2.5`) or heuristic fallback.
+/// `openrouter/anthropic/claude-sonnet-4`) or heuristic fallback. A custom server's `<server name>/<model>` is
+/// resolved by the caller, which knows the servers; here it falls to the OpenRouter slug rule.
 pub fn parse_provider_model(spec: &str) -> (ProviderId, String) {
     let trimmed = spec.trim();
     if let Some((prefix, rest)) = trimmed.split_once('/')
@@ -211,6 +220,51 @@ pub fn parse_provider_model(spec: &str) -> (ProviderId, String) {
         // Unrecognized `org/model` slug defaults to OpenRouter.
         return (ProviderId::Openrouter, trimmed.to_string());
     }
-    // Plain local model name fallback
-    (ProviderId::LocalLlm, trimmed.to_string())
+    // Plain model name with no known prefix: whichever custom OpenAI-compatible server lists it
+    (ProviderId::OpenaiCompatible, trimmed.to_string())
+}
+
+/// A custom server's name as used in model names (`strata/qwen3.8`): lowercase letters, digits, `.`, `_` and `-`,
+/// anything else turned into `-`.
+pub fn server_slug(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// True for providers whose accounts are the user's own servers, each named by its label.
+pub fn is_custom_server(p: ProviderId) -> bool {
+    matches!(p, ProviderId::OpenaiCompatible | ProviderId::AnthropicCompatible)
+}
+
+#[cfg(test)]
+mod custom_server_tests {
+    use super::*;
+
+    #[test]
+    fn server_names_become_model_prefixes() {
+        assert_eq!(server_slug("Strata"), "strata");
+        assert_eq!(server_slug("llama.cpp router :8194"), "llama.cpp-router-8194");
+        assert_eq!(server_slug("  My Box  "), "my-box");
+        assert_eq!(server_slug("!!!"), "");
+    }
+
+    #[test]
+    fn custom_server_kinds_parse_and_bare_names_go_to_openai_compatible() {
+        assert_eq!(ProviderId::parse("openai-compatible"), Some(ProviderId::OpenaiCompatible));
+        assert_eq!(ProviderId::parse("anthropic-compatible"), Some(ProviderId::AnthropicCompatible));
+        assert_eq!(ProviderId::parse("local-llm"), None);
+        assert!(is_custom_server(ProviderId::AnthropicCompatible));
+        assert!(!is_custom_server(ProviderId::Openrouter));
+        assert_eq!(parse_provider_model("gemma4-31b"), (ProviderId::OpenaiCompatible, "gemma4-31b".into()));
+        // a built-in prefix keeps its meaning
+        assert_eq!(parse_provider_model("cmd/z-ai/glm-5.3-flash").0, ProviderId::CommandCode);
+    }
 }

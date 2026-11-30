@@ -26,8 +26,8 @@ use crate::auth::{
     SESSION_COOKIE_NAME, SESSION_TTL_SECS, build_session_cookie, constant_time_eq, env_opt,
     extract_cookie,
 };
-use crate::d1::{Account, LocalLlmConfig, RequestLog, Store};
-use crate::models::{ProviderId, parse_provider_model, static_models_for};
+use crate::d1::{Account, RequestLog, Store};
+use crate::models::{ProviderId, is_custom_server, parse_provider_model, server_slug, static_models_for};
 use crate::providers::{
     complete_oauth_flow, dispatch_to_provider, ensure_fresh_token, fetch_provider_models,
     probe_account, start_oauth_flow,
@@ -268,7 +268,6 @@ async fn collect_managed_models(store: &Store) -> Vec<ManagedModelItem> {
     let now = Utc::now().timestamp();
     let disabled = store.get_disabled_models().await.unwrap_or_default();
     let opencode_free_on = store.get_opencode_free_enabled().await;
-    let local_cfg = store.get_local_llm_config().await;
     let mut seen = HashSet::new();
     let mut items = Vec::new();
 
@@ -302,7 +301,6 @@ async fn collect_managed_models(store: &Store) -> Vec<ManagedModelItem> {
             .is_empty();
         let ready = match *pid {
             ProviderId::OpencodeFree => opencode_free_on || has_acct,
-            ProviderId::LocalLlm => has_acct || !local_cfg.base_url.trim().is_empty(),
             _ => has_acct,
         };
         ready_map.insert(*pid, ready);
@@ -329,7 +327,11 @@ async fn collect_managed_models(store: &Store) -> Vec<ManagedModelItem> {
                 items.push(ManagedModelItem {
                     id: sm.full_id.clone(),
                     provider: pid.as_str().into(),
-                    provider_name: pid.display_name().into(),
+                    provider_name: if is_custom_server(*pid) {
+                        format!("{} ({})", sm.full_id.split('/').next().unwrap_or_default(), pid.display_name())
+                    } else {
+                        pid.display_name().into()
+                    },
                     model_id: sm.model_id.clone(),
                     name: sm.name.clone(),
                     context_length: sm.context_length,
@@ -403,7 +405,56 @@ struct ProviderSyncResult {
     error: Option<String>,
 }
 
+/// Every custom server of kind [pid]: its models stored as `<server name>/<model>`.
+async fn sync_custom_servers(store: &Store, pid: ProviderId) -> ProviderSyncResult {
+    let mut rows: Vec<(String, String, String, Option<u32>)> = Vec::new();
+    let mut errors = Vec::new();
+    for acct in store.list_provider_accounts(pid.as_str()).await.unwrap_or_default() {
+        let slug = server_slug(&acct.label);
+        match fetch_provider_models(pid, Some(&acct)).await {
+            Ok(models) => {
+                for m in models {
+                    rows.push((format!("{slug}/{}", m.id), m.id, m.name, m.context_length));
+                }
+            }
+            Err(e) => errors.push(format!("{slug}: {e}")),
+        }
+    }
+    match store.replace_synced_models_full(pid.as_str(), &rows).await {
+        Ok(n) => ProviderSyncResult {
+            provider: pid.as_str().into(),
+            ok: errors.is_empty() || n > 0,
+            count: n,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
+        },
+        Err(e) => ProviderSyncResult { provider: pid.as_str().into(), ok: false, count: 0, error: Some(e.to_string()) },
+    }
+}
+
+/// The user's own server added under [name] (matched on its slug), and its kind.
+async fn find_custom_server(store: &Store, name: &str) -> Option<(ProviderId, Account)> {
+    let want = server_slug(name);
+    if want.is_empty() {
+        return None;
+    }
+    for pid in [ProviderId::OpenaiCompatible, ProviderId::AnthropicCompatible] {
+        if let Some(a) = store
+            .list_provider_accounts(pid.as_str())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|a| server_slug(&a.label) == want)
+        {
+            return Some((pid, a));
+        }
+    }
+    None
+}
+
 async fn sync_models_for_provider(store: &Store, env: &Env, pid: ProviderId) -> ProviderSyncResult {
+    if is_custom_server(pid) {
+        return sync_custom_servers(store, pid).await;
+    }
     let accounts = store
         .list_provider_accounts(pid.as_str())
         .await
@@ -422,8 +473,7 @@ async fn sync_models_for_provider(store: &Store, env: &Env, pid: ProviderId) -> 
         },
         None => None,
     };
-    let local_cfg = store.get_local_llm_config().await;
-    match fetch_provider_models(pid, fresh_acct.as_ref(), &local_cfg).await {
+    match fetch_provider_models(pid, fresh_acct.as_ref()).await {
         Ok(fetched) => {
             let tuples: Vec<(String, String, Option<u32>)> = fetched
                 .into_iter()
@@ -477,12 +527,24 @@ async fn resolve_candidates(store: &Store, requested_model: &str) -> Vec<Dispatc
         _ => vec![trimmed.to_string()],
     };
     let opencode_free_on = store.get_opencode_free_enabled().await;
-    let local_cfg = store.get_local_llm_config().await;
     let now = Utc::now().timestamp();
     let mut ready = Vec::new();
     let mut cooling = Vec::new();
 
     for spec in target_specs {
+        // `<server name>/<model>`: one of the user's own servers
+        if let Some((prefix, rest)) = spec.trim().split_once('/')
+            && ProviderId::parse(prefix).is_none()
+            && let Some((pid, acct)) = find_custom_server(store, prefix).await
+        {
+            if !store.is_model_enabled(spec.trim()).await {
+                continue;
+            }
+            let cand = DispatchCandidate { provider: pid, model: rest.to_string(), account: Some(acct.clone()) };
+            if acct.cooldown_until <= now { ready.push(cand) } else { cooling.push(cand) }
+            continue;
+        }
+
         let (pid, model) = parse_provider_model(&spec);
         let canonical = format!("{}/{}", pid.as_str(), model);
         if !store.is_model_enabled(&canonical).await {
@@ -491,14 +553,23 @@ async fn resolve_candidates(store: &Store, requested_model: &str) -> Vec<Dispatc
         if pid == ProviderId::OpencodeFree && !opencode_free_on {
             continue;
         }
-        let accounts = store
+        let mut accounts = store
             .list_provider_accounts(pid.as_str())
             .await
             .unwrap_or_default();
-        if accounts.is_empty()
-            && (pid == ProviderId::OpencodeFree
-                || (pid == ProviderId::LocalLlm && !local_cfg.base_url.trim().is_empty()))
-        {
+        if is_custom_server(pid) {
+            // a bare model name: the servers that list it, else every server
+            let mut listing = Vec::new();
+            for a in &accounts {
+                if store.synced_model_exists(&format!("{}/{}", server_slug(&a.label), model)).await {
+                    listing.push(a.clone());
+                }
+            }
+            if !listing.is_empty() {
+                accounts = listing;
+            }
+        }
+        if accounts.is_empty() && pid == ProviderId::OpencodeFree {
             ready.push(DispatchCandidate {
                 provider: pid,
                 model,
@@ -589,7 +660,6 @@ async fn run_inference(
         return error_response(client_fmt, code, &msg);
     }
 
-    let local_cfg = store.get_local_llm_config().await;
     let mut last_err = String::from("All upstream candidates failed");
     let mut last_status: u16 = 502;
     let mut last_provider = String::from("none");
@@ -620,7 +690,6 @@ async fn run_inference(
             &cand.model,
             fresh_account.as_ref(),
             &canon,
-            &local_cfg,
             client_ip.as_deref(),
         )
         .await
@@ -644,7 +713,11 @@ async fn run_inference(
                     .set_account_cooldown(&a.id, Utc::now().timestamp() + cd, Some(&last_err))
                     .await;
             }
-            if up_status == 400 {
+            // surface 400 directly, except a custom server that does not have the model: another may serve it
+            let missing_model = is_custom_server(cand.provider)
+                && matches!(up_status, 400 | 404)
+                && err_body.to_ascii_lowercase().contains("not found");
+            if up_status == 400 && !missing_model {
                 break;
             }
             continue;
@@ -1343,7 +1416,6 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         .is_empty();
                     let should = match *pid {
                         ProviderId::OpencodeFree => oc_on || has_acct,
-                        ProviderId::LocalLlm => has_acct || !store.get_local_llm_config().await.base_url.trim().is_empty(),
                         _ => has_acct,
                     };
                     if should {
@@ -1463,13 +1535,13 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             let auth_type = body.auth_type.unwrap_or_else(|| {
                 if token.starts_with("sk-ant-oat") {
                     "oauth".into()
-                } else if matches!(pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) && token.is_empty() {
+                } else if (is_custom_server(pid) || pid == ProviderId::OpencodeFree) && token.is_empty() {
                     "none".into()
                 } else {
                     "apikey".into()
                 }
             });
-            if token.is_empty() && !matches!(pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) {
+            if token.is_empty() && !(is_custom_server(pid) || pid == ProviderId::OpencodeFree) {
                 return json_resp(400, &json!({ "error": "access_token / API key is required" }));
             }
             let label = body
@@ -1559,8 +1631,7 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 Ok(a) => a,
                 Err(e) => return json_resp(200, &json!({ "ok": false, "status": 401, "detail": e.to_string() })),
             };
-            let local_cfg = store.get_local_llm_config().await;
-            let res = probe_account(&fresh, &local_cfg).await?;
+            let res = probe_account(&fresh).await?;
             json_resp(200, &res)
         })
         .post_async("/api/accounts/:id/clear-cooldown", |req, ctx| async move {
@@ -1743,68 +1814,6 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 Some(l) => json_resp(200, &serde_json::to_value(l).unwrap_or(json!({}))),
                 None => json_resp(404, &json!({ "error": "Log not found" })),
             }
-        })
-        .get_async("/api/local-llm", |req, ctx| async move {
-            let store = get_store(&ctx.env)?;
-            if let Some(r) = require_admin(&store, &ctx.env, &req).await {
-                return Ok(r);
-            }
-            let cfg = store.get_local_llm_config().await;
-            let (reachable, models, last_err) = if cfg.base_url.trim().is_empty() {
-                (false, vec![], Some("Enter a public or Cloudflare-tunneled llama.cpp Base URL".into()))
-            } else {
-                match fetch_provider_models(ProviderId::LocalLlm, None, &cfg).await {
-                    Ok(ms) => (true, ms.into_iter().map(|m| m.id).collect(), None),
-                    Err(e) => (false, vec![], Some(e.to_string())),
-                }
-            };
-            json_resp(
-                200,
-                &json!({
-                    "config": cfg,
-                    "reachable": reachable,
-                    "managed_running": false,
-                    "managed_pid": Value::Null,
-                    "discovered_models": models,
-                    "last_error": last_err,
-                }),
-            )
-        })
-        .post_async("/api/local-llm", |mut req, ctx| async move {
-            let store = get_store(&ctx.env)?;
-            if let Some(r) = require_admin(&store, &ctx.env, &req).await {
-                return Ok(r);
-            }
-            let cfg: LocalLlmConfig = req.json().await?;
-            store.set_local_llm_config(&cfg).await?;
-            json_resp(
-                200,
-                &json!({
-                    "config": cfg,
-                    "reachable": false,
-                    "managed_running": false,
-                    "managed_pid": Value::Null,
-                    "discovered_models": [],
-                    "last_error": Value::Null,
-                }),
-            )
-        })
-        .post_async("/api/local-llm/start", |req, ctx| async move {
-            let store = get_store(&ctx.env)?;
-            if let Some(r) = require_admin(&store, &ctx.env, &req).await {
-                return Ok(r);
-            }
-            json_resp(
-                400,
-                &json!({ "error": "Managed llama-server spawning is only available on native builds; point Base URL at a Cloudflare Tunnel instead." }),
-            )
-        })
-        .post_async("/api/local-llm/stop", |req, ctx| async move {
-            let store = get_store(&ctx.env)?;
-            if let Some(r) = require_admin(&store, &ctx.env, &req).await {
-                return Ok(r);
-            }
-            json_resp(200, &json!({ "ok": true }))
         })
         .run(req, env)
         .await

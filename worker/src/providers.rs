@@ -17,7 +17,7 @@ use crate::auth::{
     antigravity_oauth_client_id, antigravity_oauth_client_secret, claude_oauth_client_id,
     codex_oauth_client_id, pkce_s256, random_bytes, random_hex, random_url_token,
 };
-use crate::d1::{Account, LocalLlmConfig, OAuthPending, Store};
+use crate::d1::{Account, OAuthPending, Store};
 use crate::models::ProviderId;
 use crate::translator::{
     CanonicalRequest, WireFormat, to_antigravity_envelope, to_claude_messages, to_openai_chat,
@@ -148,7 +148,6 @@ pub async fn dispatch_to_provider(
     model: &str,
     account: Option<&Account>,
     req: &CanonicalRequest,
-    local_cfg: &LocalLlmConfig,
     client_ip: Option<&str>,
 ) -> Result<UpstreamDispatch> {
     match provider {
@@ -423,24 +422,13 @@ pub async fn dispatch_to_provider(
             })
         }
 
-        ProviderId::LocalLlm => {
-            let base = account
-                .and_then(|a| a.base_url.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&local_cfg.base_url)
-                .trim_end_matches('/');
-            if base.is_empty() {
-                return Err(err("Set a public or Cloudflare-tunneled llama.cpp Base URL in Local llama.cpp tab"));
-            }
-            let url = format!("{base}/chat/completions");
-            let api_key = account
-                .map(|a| a.access_token.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&local_cfg.api_key);
+        ProviderId::OpenaiCompatible => {
+            let acct = account.ok_or_else(|| err("No OpenAI-compatible server configured"))?;
+            let url = format!("{}/chat/completions", server_base(acct)?);
             let body = to_openai_chat(req, model, req.stream, None);
             let mut hdrs = vec![("Content-Type", "application/json".to_string())];
-            if !api_key.trim().is_empty() {
-                hdrs.push(("Authorization", format!("Bearer {}", api_key.trim())));
+            if !acct.access_token.trim().is_empty() {
+                hdrs.push(("Authorization", format!("Bearer {}", acct.access_token.trim())));
             }
             let response = send_fetch(Method::Post, &url, &hdrs, Some(body.to_string())).await?;
             Ok(UpstreamDispatch {
@@ -449,13 +437,51 @@ pub async fn dispatch_to_provider(
                 upstream_streaming: req.stream,
             })
         }
+
+        ProviderId::AnthropicCompatible => {
+            let acct = account.ok_or_else(|| err("No Anthropic-compatible server configured"))?;
+            let url = format!("{}/messages", server_base(acct)?);
+            let body = to_claude_messages(req, model, req.stream, false);
+            let mut hdrs = vec![
+                ("Content-Type", "application/json".to_string()),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ];
+            if !acct.access_token.trim().is_empty() {
+                hdrs.push(("x-api-key", acct.access_token.trim().to_string()));
+                hdrs.push(("Authorization", format!("Bearer {}", acct.access_token.trim())));
+            }
+            let response = send_fetch(Method::Post, &url, &hdrs, Some(body.to_string())).await?;
+            Ok(UpstreamDispatch {
+                response,
+                upstream_format: WireFormat::ClaudeMessages,
+                upstream_streaming: req.stream,
+            })
+        }
     }
+}
+
+/// A custom server's API root: its address with any trailing `/`, `/chat/completions`, `/messages` or `/models`
+/// taken off.
+pub fn server_base(acct: &Account) -> Result<String> {
+    let raw = acct
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err(format!("Server '{}' has no address (Base URL)", acct.label)))?;
+    let mut b = raw.trim_end_matches('/');
+    for suffix in ["/chat/completions", "/messages", "/models"] {
+        if let Some(x) = b.strip_suffix(suffix) {
+            b = x;
+            break;
+        }
+    }
+    Ok(b.trim_end_matches('/').to_string())
 }
 
 pub async fn fetch_provider_models(
     provider: ProviderId,
     account: Option<&Account>,
-    local_cfg: &LocalLlmConfig,
 ) -> Result<Vec<FetchedModel>> {
     let mut resp = match provider {
         ProviderId::Claude => {
@@ -646,24 +672,20 @@ pub async fn fetch_provider_models(
             send_fetch(Method::Get, &format!("{base}/models"), &hdrs, None).await?
         }
 
-        ProviderId::LocalLlm => {
-            let base = account
-                .and_then(|a| a.base_url.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&local_cfg.base_url)
-                .trim_end_matches('/');
-            if base.is_empty() {
-                return Err(err("No Local LLM Base URL configured"));
-            }
-            let api_key = account
-                .map(|a| a.access_token.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&local_cfg.api_key);
+        ProviderId::OpenaiCompatible | ProviderId::AnthropicCompatible => {
+            let acct = account.ok_or_else(|| err("No server configured"))?;
+            let key = acct.access_token.trim();
             let mut hdrs = Vec::new();
-            if !api_key.trim().is_empty() {
-                hdrs.push(("Authorization", format!("Bearer {}", api_key.trim())));
+            if !key.is_empty() {
+                hdrs.push(("Authorization", format!("Bearer {key}")));
+                if provider == ProviderId::AnthropicCompatible {
+                    hdrs.push(("x-api-key", key.to_string()));
+                }
             }
-            send_fetch(Method::Get, &format!("{base}/models"), &hdrs, None).await?
+            if provider == ProviderId::AnthropicCompatible {
+                hdrs.push(("anthropic-version", "2023-06-01".to_string()));
+            }
+            send_fetch(Method::Get, &format!("{}/models", server_base(acct)?), &hdrs, None).await?
         }
     };
 
@@ -681,11 +703,11 @@ pub async fn fetch_provider_models(
     Ok(parsed)
 }
 
-pub async fn probe_account(acct: &Account, local_cfg: &LocalLlmConfig) -> Result<Value> {
+pub async fn probe_account(acct: &Account) -> Result<Value> {
     let Some(pid) = ProviderId::parse(&acct.provider) else {
         return Err(err(format!("Unknown provider {}", acct.provider)));
     };
-    match fetch_provider_models(pid, Some(acct), local_cfg).await {
+    match fetch_provider_models(pid, Some(acct)).await {
         Ok(models) => Ok(json!({
             "ok": true,
             "status": 200,

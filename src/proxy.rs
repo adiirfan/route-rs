@@ -9,7 +9,7 @@ use chrono::Utc;
 use reqwest::{Client, Proxy};
 
 use crate::db::{Account, Db};
-use crate::models::{ProviderId, parse_provider_model};
+use crate::models::{ProviderId, is_custom_server, parse_provider_model, server_slug};
 
 pub struct ProxyPool {
     default_proxy: Option<String>,
@@ -88,6 +88,19 @@ pub fn resolve_candidates(db: &Db, requested_model: &str) -> Vec<DispatchCandida
     let mut cooling = Vec::new();
 
     for spec in target_specs {
+        // `<server name>/<model>`: one of the user's own servers, by the name it was added under
+        if let Some((prefix, rest)) = spec.trim().split_once('/')
+            && ProviderId::parse(prefix).is_none()
+            && let Some((pid, acct)) = find_custom_server(db, prefix)
+        {
+            if !db.is_model_enabled(spec.trim()) {
+                continue;
+            }
+            let cand = DispatchCandidate { provider: pid, model: rest.to_string(), account: Some(acct.clone()) };
+            if acct.cooldown_until <= now { ready.push(cand) } else { cooling.push(cand) }
+            continue;
+        }
+
         let (pid, model) = parse_provider_model(&spec);
         let canonical_id = format!("{}/{}", pid.as_str(), model);
         if !db.is_model_enabled(&canonical_id) {
@@ -96,10 +109,21 @@ pub fn resolve_candidates(db: &Db, requested_model: &str) -> Vec<DispatchCandida
         if pid == ProviderId::OpencodeFree && !db.get_opencode_free_enabled() {
             continue;
         }
-        let accounts = db.list_provider_accounts(pid.as_str()).unwrap_or_default();
+        let mut accounts = db.list_provider_accounts(pid.as_str()).unwrap_or_default();
+        if is_custom_server(pid) {
+            // a bare model name (or `openai-compatible/<model>`): the servers that list it, else every server
+            let listing: Vec<Account> = accounts
+                .iter()
+                .filter(|a| db.synced_model_exists(&format!("{}/{}", server_slug(&a.label), model)))
+                .cloned()
+                .collect();
+            if !listing.is_empty() {
+                accounts = listing;
+            }
+        }
 
-        if accounts.is_empty() && matches!(pid, ProviderId::LocalLlm | ProviderId::OpencodeFree) {
-            // Local llama.cpp and OpenCode Free (anonymous `Bearer public`) work with zero accounts.
+        if accounts.is_empty() && pid == ProviderId::OpencodeFree {
+            // OpenCode Free (anonymous `Bearer public`) works with zero accounts.
             ready.push(DispatchCandidate {
                 provider: pid,
                 model,
@@ -125,6 +149,25 @@ pub fn resolve_candidates(db: &Db, requested_model: &str) -> Vec<DispatchCandida
     // Try non-cooling accounts first, then fall back to cooling ones if all are in cooldown.
     ready.extend(cooling);
     ready
+}
+
+/// The user's own server (OpenAI- or Anthropic-compatible) added under [name], matched on its slug.
+pub fn find_custom_server(db: &Db, name: &str) -> Option<(ProviderId, Account)> {
+    let want = server_slug(name);
+    if want.is_empty() {
+        return None;
+    }
+    for pid in [ProviderId::OpenaiCompatible, ProviderId::AnthropicCompatible] {
+        if let Some(a) = db
+            .list_provider_accounts(pid.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .find(|a| server_slug(&a.label) == want)
+        {
+            return Some((pid, a));
+        }
+    }
+    None
 }
 
 /// Compute cooldown seconds from an upstream HTTP failure status.

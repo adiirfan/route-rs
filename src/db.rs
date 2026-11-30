@@ -15,7 +15,7 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
-    pub provider: String, // claude | codex | antigravity | command-code | opencode-go | openrouter | local-llm
+    pub provider: String, // claude | codex | antigravity | command-code | opencode-go | openrouter | openai-compatible | anthropic-compatible
     pub label: String,
     pub auth_type: String, // oauth | apikey | none
     pub access_token: String,
@@ -103,7 +103,7 @@ impl Account {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FallbackRoute {
     pub alias: String,       // e.g. "smart", "fast", "claude-sonnet-4-6"
-    pub targets: Vec<String>, // ordered list of "provider/model", e.g. ["claude/claude-sonnet-4-6", "antigravity/claude-sonnet-4-6", "local-llm/qwen2.5-coder"]
+    pub targets: Vec<String>, // ordered list of "provider/model", e.g. ["claude/claude-sonnet-4-6", "antigravity/claude-sonnet-4-6", "strata/qwen2.5-coder"]
     pub updated_at: i64,
 }
 
@@ -179,37 +179,6 @@ pub struct ProviderStat {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub avg_latency_ms: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LocalLlmConfig {
-    pub base_url: String,
-    pub api_key: String,
-    pub binary_path: String,
-    pub model_path: String,
-    pub host: String,
-    pub port: u16,
-    pub ctx_size: u32,
-    pub gpu_layers: i32,
-    pub extra_args: String,
-    pub auto_start: bool,
-}
-
-impl Default for LocalLlmConfig {
-    fn default() -> Self {
-        Self {
-            base_url: "http://127.0.0.1:8080/v1".into(),
-            api_key: String::new(),
-            binary_path: "llama-server".into(),
-            model_path: String::new(),
-            host: "127.0.0.1".into(),
-            port: 8080,
-            ctx_size: 8192,
-            gpu_layers: -1,
-            extra_args: String::new(),
-            auto_start: false,
-        }
-    }
 }
 
 pub struct Db {
@@ -320,6 +289,16 @@ impl Db {
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL
             );
+            "#,
+        )?;
+        // The built-in llama.cpp provider ("local-llm") became a custom OpenAI-compatible server: its accounts move
+        // over (each named by its label), and its old model list and settings go, so nothing points at them.
+        conn.execute_batch(
+            r#"
+            UPDATE accounts SET provider = 'openai-compatible' WHERE provider = 'local-llm';
+            DELETE FROM synced_models WHERE provider = 'local-llm';
+            DELETE FROM model_visibility WHERE model_id LIKE 'local-llm/%';
+            DELETE FROM kv_settings WHERE key = 'local_llm_config';
             "#,
         )?;
         Ok(Self {
@@ -742,19 +721,6 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_local_llm_config(&self) -> LocalLlmConfig {
-        self.get_setting("local_llm_config")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn set_local_llm_config(&self, cfg: &LocalLlmConfig) -> Result<()> {
-        let json = serde_json::to_string(cfg)?;
-        self.set_setting("local_llm_config", &json)
-    }
-
     pub fn get_opencode_free_enabled(&self) -> bool {
         self.get_setting("opencode_free_enabled")
             .ok()
@@ -1079,6 +1045,46 @@ impl Db {
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Replaces every synced model of [provider] with [models], given as (full id, model id, name, context
+    /// length). For custom servers, whose full ids carry the server name rather than the provider name.
+    pub fn replace_synced_models_full(
+        &self,
+        provider: &str,
+        models: &[(String, String, String, Option<u32>)],
+    ) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM synced_models WHERE provider = ?1", params![provider])?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO synced_models
+                    (full_id, provider, model_id, name, context_length, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (full_id, mid, name, ctx) in models {
+                if mid.trim().is_empty() {
+                    continue;
+                }
+                stmt.execute(params![full_id, provider, mid.trim(), name, ctx.map(i64::from), now])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Whether a synced model with this full id exists (a custom server lists it).
+    pub fn synced_model_exists(&self, full_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT 1 FROM synced_models WHERE full_id = ?1", params![full_id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     pub fn get_models_auto_sync(&self) -> bool {

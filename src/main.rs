@@ -20,7 +20,6 @@ use crate::config::AppConfig;
 use crate::db::Db;
 use crate::logging::LogHub;
 use crate::oauth::OAuthManager;
-use crate::providers::local_llm::LocalLlmManager;
 use crate::proxy::ProxyPool;
 use crate::server::{AppState, build_router};
 
@@ -47,14 +46,6 @@ async fn main() -> Result<()> {
     let logs = Arc::new(LogHub::new(Arc::clone(&db), &config.data_dir, config.log_payloads));
     let proxies = Arc::new(ProxyPool::new(config.default_proxy_url.clone()));
     let oauth = Arc::new(OAuthManager::new(Arc::clone(&db), Arc::clone(&proxies)));
-    let local_llm = Arc::new(LocalLlmManager::new(Arc::clone(&db), Arc::clone(&proxies)));
-
-    if local_llm.config().auto_start {
-        if let Err(e) = local_llm.start_managed() {
-            tracing::warn!("local llama-server auto_start failed: {e}");
-        }
-    }
-
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr).await?;
     let actual_addr: SocketAddr = listener.local_addr()?;
@@ -103,7 +94,6 @@ async fn main() -> Result<()> {
         logs,
         proxies,
         oauth,
-        local_llm: Arc::clone(&local_llm),
         started_at: Utc::now().timestamp(),
     };
 
@@ -129,7 +119,6 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("shutting down route-rs...");
-            local_llm.stop_managed();
         })
         .await?;
 

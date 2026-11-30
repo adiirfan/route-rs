@@ -1,11 +1,10 @@
 name: CI & Cross-Platform Release
 
+# Runs only for a release: pushing a version tag (v1.2.3) tests, builds every platform and publishes the release.
+# Ordinary commits and pull requests start nothing. "Run workflow" on the Actions page builds by hand (no release).
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
