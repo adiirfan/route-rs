@@ -21,6 +21,10 @@ const PORT = Number(process.env.OPENCODE_FREE_RELAY_PORT || 20199);
 const HOST = process.env.OPENCODE_FREE_RELAY_HOST || "127.0.0.1";
 const UPSTREAM = (process.env.OPENCODE_FREE_RELAY_UPSTREAM || "https://opencode.ai").replace(/\/+$/, "");
 const TOKEN = (process.env.OPENCODE_FREE_RELAY_TOKEN || "").trim();
+// Optional path prefix: OPENCODE_FREE_RELAY_STRIP_PREFIX="/zen" makes the relay serve
+// /zen/inference/v1/... and forward /inference/v1/... upstream. Lets an internet-facing
+// deployment hide behind an unguessable path when headers can't be sent (Workers).
+const STRIP_PREFIX = (process.env.OPENCODE_FREE_RELAY_STRIP_PREFIX || "").replace(/\/+$/, "");
 const AUTH_HEADER = "x-opencode-relay-auth";
 const HOP_BY_HOP = new Set(["host", "connection", "content-length", "accept-encoding", "transfer-encoding", AUTH_HEADER]);
 const STRIP_RESPONSE = new Set(["content-encoding", "content-length", "transfer-encoding"]);
@@ -57,6 +61,11 @@ Bun.serve({
       return json(200, { ok: true, upstream: UPSTREAM, runtime: `bun ${process.versions.bun ?? ""}` });
     }
     if (req.method !== "POST") return json(405, { error: "method not allowed" });
+    let path = url.pathname;
+    if (STRIP_PREFIX) {
+      if (!path.startsWith(STRIP_PREFIX + "/")) return json(404, { error: "not found" });
+      path = path.slice(STRIP_PREFIX.length);
+    }
     if (TOKEN && !sameSecret(req.headers.get(AUTH_HEADER) || "", TOKEN)) {
       return json(401, { error: "relay authentication required" });
     }
@@ -66,7 +75,7 @@ Bun.serve({
     }
     let upstream;
     try {
-      upstream = await fetch(`${UPSTREAM}${url.pathname}${url.search}`, {
+      upstream = await fetch(`${UPSTREAM}${path}${url.search}`, {
         method: "POST",
         headers,
         body: await req.arrayBuffer(),
