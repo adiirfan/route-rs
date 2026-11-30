@@ -51,6 +51,39 @@ route-rs \
   --proxy socks5h://127.0.0.1:1080
 ```
 
+## OpenCode Free Tier (the 429 "Free models work in OpenCode" error)
+
+The `opencode.ai` free models gate hard on **two independent things** (measured 2026-11-30,
+mirrored from the OmniRoute free-tier contract):
+
+1. **Request shape** — `messages[0]` must be the genuine OpenCode CLI system prompt and the
+   body must declare the full CLI tool set (`bash`/`edit`/`read`/`write`/`task`/...). A
+   lone placeholder tool answers 429 `FreeUsageLimitError` even from a served client.
+2. **Client fingerprint** — the upstream serves the identical request from **Bun's native
+   fetch** (the OpenCode CLI is a Bun app) and answers 429 to every other HTTP stack,
+   including Rust `reqwest`, Node `fetch` and curl.
+
+Because 2 can't be fixed from a Rust process, run the bundled Bun relay
+(`relay/opencode-free-relay.js`, a ~90-line pass-through) and point the provider at it:
+
+```bash
+bun relay/opencode-free-relay.js                 # listens on 127.0.0.1:20199
+OPENCODE_FREE_RELAY_URL=http://127.0.0.1:20199 route-rs
+```
+
+With `OPENCODE_FREE_RELAY_URL` set, OpenCode Free dispatch routes to the relay (path
+preserved) and automatically sends the canonical CLI body (prompt + tool set from
+`assets/opencode-cli-prompt.txt` / `assets/opencode-cli-tools.json`). Optional shared
+secret: `OPENCODE_FREE_RELAY_TOKEN` (relay checks the `x-opencode-relay-auth` header;
+required when the relay binds to a non-loopback host). Without the env var the old
+placeholder contract is kept byte-for-byte (used when route-rs itself runs under Bun).
+
+**Cloudflare Workers build:** the WASM runtime cannot run the relay locally — set the
+OpenCode Free account's `base_url` to a relay you run elsewhere, e.g.
+`https://your-relay.example.com/inference/v1` (bind that relay with
+`OPENCODE_FREE_RELAY_TOKEN` when non-loopback; the worker currently sends no auth header,
+so keep it reachable only to trusted callers, e.g. a private tunnel).
+
 ## Deploy to Cloudflare Workers Free (Rust WASM + D1)
 
 The [`worker/`](worker/) crate compiles `route-rs` directly to **Cloudflare Workers** (`workers-rs` + **Cloudflare D1** SQLite), sharing `src/models.rs`, `src/translator.rs`, and the embedded Dark Holo Web UI (`src/webui/index.html`) with the native binary.

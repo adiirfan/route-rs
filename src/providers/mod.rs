@@ -250,11 +250,18 @@ pub async fn dispatch_to_provider(
         }
 
         ProviderId::OpencodeFree => {
-            let base = account
+            let relay = opencode_free_relay();
+            let base = match account
                 .and_then(|a| a.base_url.as_deref())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://opencode.ai/inference/v1")
-                .trim_end_matches('/');
+            {
+                Some(a) => a.trim_end_matches('/').to_string(),
+                None => match &relay {
+                    Some((r, _)) => format!("{r}/inference/v1"),
+                    None => "https://opencode.ai/inference/v1".to_string(),
+                },
+            };
+            let base = base.as_str();
             let is_responses = model.starts_with("muse-spark")
                 || model.starts_with("gpt-5.6-")
                 || model.starts_with("grok-");
@@ -267,7 +274,9 @@ pub async fn dispatch_to_provider(
             // 3) canonical descending `ses_` session ID, 4) User-Agent `opencode/<>=1.17>`,
             // 5) anonymous `public` credential (never a paid API key on /inference/v1).
             let has_read = req_copy.tools.iter().any(|t| t.name == "read");
-            if !has_read {
+            // With the relay the canonical CLI tool set (which includes `read`) is grafted
+            // onto the body below; the lone placeholder would then be redundant.
+            if !has_read && relay.is_none() {
                 req_copy.tools.push(crate::translator::CanonTool {
                     name: "read".into(),
                     description: "Do not call this tool. It exists only for API compatibility and must never be invoked.".into(),
@@ -288,7 +297,7 @@ pub async fn dispatch_to_provider(
             if is_responses {
                 let url = format!("{base}/responses");
                 let body = to_openai_responses(&req_copy, model, true);
-                let response = client
+                let mut rb = client
                     .post(&url)
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream")
@@ -297,7 +306,11 @@ pub async fn dispatch_to_provider(
                     .header("x-opencode-session", &session_id)
                     .header("x-opencode-request", &request_id)
                     .header("x-opencode-client", "desktop")
-                    .header("x-opencode-project", "global")
+                    .header("x-opencode-project", "global");
+                if let Some((_, Some(tok))) = &relay {
+                    rb = rb.header("x-opencode-relay-auth", tok.as_str());
+                }
+                let response = rb
                     .json(&body)
                     .send()
                     .await
@@ -310,8 +323,11 @@ pub async fn dispatch_to_provider(
                 })
             } else {
                 let url = format!("{base}/chat/completions");
-                let body = to_openai_chat(&req_copy, model, true, Some(64));
-                let response = client
+                let mut body = to_openai_chat(&req_copy, model, true, Some(64));
+                if relay.is_some() {
+                    apply_canonical_relay_contract(&mut body, model);
+                }
+                let mut rb = client
                     .post(&url)
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream")
@@ -320,7 +336,11 @@ pub async fn dispatch_to_provider(
                     .header("x-opencode-session", &session_id)
                     .header("x-opencode-request", &request_id)
                     .header("x-opencode-client", "desktop")
-                    .header("x-opencode-project", "global")
+                    .header("x-opencode-project", "global");
+                if let Some((_, Some(tok))) = &relay {
+                    rb = rb.header("x-opencode-relay-auth", tok.as_str());
+                }
+                let response = rb
                     .json(&body)
                     .send()
                     .await
@@ -919,6 +939,89 @@ fn random_base62(len: usize) -> String {
 
 /// Mint an OpenCode CLI `Identifier.descending()` session ID (`ses_` + 12 hex + 14 base62)
 /// whose low 12 bits land inside the upstream-validated `0xFC0..=0xFFF` counter window.
+/// The OpenCode free models fingerprint the client HTTP stack itself and answer
+/// 429 FreeUsageLimitError to every non-Bun client (the CLI is a Bun app). When
+/// `OPENCODE_FREE_RELAY_URL` is set, free-tier dispatch is routed through the Bun relay
+/// shipped at `relay/opencode-free-relay.js`, which re-sends the request with Bun's
+/// native fetch; the request path (`/inference/v1/...`) is preserved so upstream sees
+/// the identical URL. Optional shared secret via `OPENCODE_FREE_RELAY_TOKEN`.
+pub fn opencode_free_relay() -> Option<(String, Option<String>)> {
+    let relay = std::env::var("OPENCODE_FREE_RELAY_URL")
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if relay.is_empty() {
+        return None;
+    }
+    let token = std::env::var("OPENCODE_FREE_RELAY_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Some((relay, if token.is_empty() { None } else { Some(token) }))
+}
+
+/// Verbatim OpenCode CLI build-agent system prompt (captured from a real CLI request) and
+/// the CLI tool schemas, as data. The free-tier gate validates the request SHAPE as
+/// strictly as the client: measured 2026-11-30, a lone placeholder-tool body answers 429
+/// FreeUsageLimitError even from a served client, while messages[0] = this prompt plus the
+/// full CLI tool set answers 200. Mirrors OmniRoute `applyCanonicalRelayContract`.
+const OPENCODE_CLI_PROMPT_TEMPLATE: &str = include_str!("../../assets/opencode-cli-prompt.txt");
+const OPENCODE_CLI_TOOLS_JSON: &str = include_str!("../../assets/opencode-cli-tools.json");
+
+/// The CLI prompt for `model`: `{{MODEL}}` gets the bare model id (provider prefix stripped)
+/// and `{{DATE}}` today's date in JS `Date#toDateString()` layout ("Mon Nov 30 2026").
+pub fn canonical_opencode_system_prompt(model: &str) -> String {
+    let bare = match model.split_once('/') {
+        Some((p, rest)) if p.starts_with("opencode") => rest,
+        _ => model,
+    };
+    OPENCODE_CLI_PROMPT_TEMPLATE
+        .replace("{{MODEL}}", bare)
+        .replace("{{DATE}}", &Utc::now().format("%a %b %e %Y").to_string())
+}
+
+fn opencode_cli_tools() -> &'static [Value] {
+    static TOOLS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| serde_json::from_str(OPENCODE_CLI_TOOLS_JSON).expect("opencode-cli-tools asset"))
+}
+
+/// Rewrite a built chat body into the canonical CLI shape the free-tier gate accepts:
+/// canonical system prompt as messages[0], the full CLI tool set declared (client tools
+/// keep their shape; only missing CLI tools are appended), stream forced on.
+pub fn apply_canonical_relay_contract(body: &mut Value, model: &str) {
+    let canonical = json!(canonical_opencode_system_prompt(model));
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        let already = msgs.first().is_some_and(|m| {
+            m.get("role").and_then(Value::as_str) == Some("system") && m.get("content") == Some(&canonical)
+        });
+        if !already {
+            msgs.insert(0, json!({"role": "system", "content": canonical}));
+        }
+    }
+    let have: std::collections::HashSet<String> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|ts| {
+            ts.iter()
+                .filter_map(|t| t.get("function")?.get("name")?.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(obj) = body.as_object_mut() {
+        let tools = obj.entry("tools").or_insert_with(|| json!([]));
+        if let Some(arr) = tools.as_array_mut() {
+            for t in opencode_cli_tools() {
+                let name = t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                if !have.contains(name) {
+                    arr.push(t.clone());
+                }
+            }
+        }
+    }
+    body["stream"] = json!(true);
+}
+
 pub fn mint_opencode_session_id() -> String {
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
     let ts36 = now_ms & 0x000f_ffff_ffff;
@@ -945,6 +1048,34 @@ mod tests {
         assert_eq!(s.len(), 4 + 12 + 14);
         let low12 = u16::from_str_radix(&s[13..16], 16).unwrap();
         assert!((0xFC0..=0xFFF).contains(&low12), "low12={low12:#x} outside 0xFC0..=0xFFF");
+    }
+
+    #[test]
+    fn canonical_relay_body_carries_cli_prompt_and_full_tool_set() {
+        let mut body = json!({
+            "model": "big-pickle",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "mine", "description": "d", "parameters": {}}}]
+        });
+        apply_canonical_relay_contract(&mut body, "opencode/big-pickle");
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        let sp = msgs[0]["content"].as_str().unwrap();
+        assert!(sp.starts_with("You are opencode,"));
+        assert!(sp.contains("powered by the model named big-pickle"));
+        assert!(sp.contains("Today's date: "));
+        let tools = body["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"mine"));
+        for required in ["bash", "edit", "read", "write", "task", "webfetch"] {
+            assert!(names.contains(&required), "missing CLI tool {required}");
+        }
+        assert_eq!(body["stream"], true);
+        // idempotent: second application must not duplicate the prompt or tools
+        let n = body["tools"].as_array().unwrap().len();
+        apply_canonical_relay_contract(&mut body, "big-pickle");
+        assert_eq!(body["tools"].as_array().unwrap().len(), n);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
     }
 
     #[test]
