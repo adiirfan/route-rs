@@ -2,6 +2,15 @@ name = "route-rs"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-01-01"
 
+# live trigger: route.adiirfan.eu (custom domain, matches the Cloudflare-side state)
+workers_dev = false
+
+[[routes]]
+pattern = "route.adiirfan.eu"
+zone_name = "adiirfan.eu"
+custom_domain = true
+
+
 [build]
 command = "cargo install -q worker-build && worker-build --release"
 
@@ -12,7 +21,7 @@ command = "cargo install -q worker-build && worker-build --release"
 [[d1_databases]]
 binding = "DB"
 database_name = "route-rs-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "295ecfa9-5936-4529-bd43-da66ef4cc736"
 
 [vars]
 # Store full request/response bodies in D1 logs ("true" or "false")

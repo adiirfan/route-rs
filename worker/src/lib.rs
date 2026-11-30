@@ -614,12 +614,14 @@ async fn run_inference(
             None => None,
         };
 
+        let client_ip = req.headers().get("CF-Connecting-IP").ok().flatten();
         let mut dispatch = match dispatch_to_provider(
             cand.provider,
             &cand.model,
             fresh_account.as_ref(),
             &canon,
             &local_cfg,
+            client_ip.as_deref(),
         )
         .await
         {
