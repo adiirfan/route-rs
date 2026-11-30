@@ -1,10 +1,10 @@
 # route-rs
 
-Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark Holo Web UI**, OAuth2 PKCE subscription login, Gateway API key protection, per-model catalog controls, local `llama.cpp` support, per-account HTTP/SOCKS5 proxies, automatic fallback chains, and SQLite + JSONL logging.
+Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark Holo Web UI**, OAuth2 PKCE subscription login, Gateway API key protection, per-model catalog controls, your own OpenAI- and Anthropic-compatible servers, per-account HTTP/SOCKS5 proxies, automatic fallback chains, and SQLite + JSONL logging.
 
 ## Features
 
-- **8 Focused Providers**:
+- **7 Built-in Providers, plus Your Own Servers**:
   - **Claude** (OAuth2 PKCE subscription login, `claude setup-token`, or Anthropic API key)
   - **Codex / OpenAI** (OAuth2 PKCE with loopback `:1455` + paste-URL fallback, Responses API)
   - **Antigravity / Google** (Google OAuth2 PKCE + `loadCodeAssist` project discovery)
@@ -12,7 +12,12 @@ Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark H
   - **OpenCode Go** (`opencode.ai/zen/go/v1`, auto-routing OpenAI & Claude target models)
   - **OpenCode Free** (zero-setup built-in provider, enabled by default with a settings toggle)
   - **OpenRouter** (`openrouter.ai/api/v1`)
-  - **`llama.cpp` / Local LLM** (proxies `llama-server`, Ollama, or LM Studio + optional managed `llama-server` launcher)
+  - **OpenAI-compatible servers** you add yourself (llama.cpp, vLLM, Ollama, LM Studio, Strata, any `/v1/chat/completions` API)
+  - **Anthropic-compatible servers** you add yourself (any `/v1/messages` API)
+
+  Each server you add gets a short name, and its models are called `<name>/<model>`, e.g. `strata/qwen3.8` or
+  `llamacpp/gemma4-31b`. Its model list is read from the server's `/models`. A bare model name with no prefix goes to
+  whichever OpenAI-compatible server lists it. Names of built-in providers (`claude`, `openrouter`, ...) can't be used.
 - **Web UI Admin Login**:
   - Auto-generates an initial admin password (`rr-adm-...`) on first boot (printed in the startup banner) or accepts `--admin-token` / `ROUTE_ADMIN_TOKEN`.
   - Protects the Dark Holo Web UI, every `/api/*` endpoint, and `/api/logs/stream` SSE using salted SHA-256 password hashing + `HttpOnly; SameSite=Lax` SQLite session cookies, with in-UI password change & logout-all-devices controls (and `--reset-admin-password` CLI recovery).
@@ -29,7 +34,7 @@ Lean, cross-platform Rust AI gateway & inference proxy with an embedded **Dark H
   - `POST /v1/responses` (OpenAI Responses — Codex CLI)
   - `GET /v1/models`
 - **Bidirectional Format Translation**: OpenAI Chat ↔ Anthropic Messages ↔ OpenAI Responses ↔ Gemini/Antigravity (both JSON and live SSE streaming).
-- **Proxy & Fallback Engine**: Per-account HTTP/HTTPS/SOCKS5 upstream proxy, priority rotation, automatic 429/5xx cooldowns, and named fallback chains (`smart` → `claude/...` → `antigravity/...` → `local-llm/...`).
+- **Proxy & Fallback Engine**: Per-account HTTP/HTTPS/SOCKS5 upstream proxy, priority rotation, automatic 429/5xx cooldowns, and named fallback chains (`smart` → `claude/...` → `antigravity/...` → `<your server>/...`).
 - **Dual Logging**: Bundled SQLite (`route.db`) + rotating `requests.jsonl` + real-time SSE log viewer with request/response payload inspection.
 - **Single Static Binary**: Pure-Rust `rustls` TLS + bundled SQLite + embedded HTML/CSS/JS Dark Holo Web UI (no Node.js, no OpenSSL, no external assets).
 

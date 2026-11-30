@@ -1,8 +1,6 @@
 //! Unified upstream dispatcher for all 7 supported providers:
 //! Claude, Codex (OpenAI), Antigravity (Google), Command Code, OpenCode Go,
-//! OpenRouter, and llama.cpp / Local LLM.
-
-pub mod local_llm;
+//! OpenRouter, and the user's own OpenAI-compatible and Anthropic-compatible servers.
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -13,7 +11,6 @@ use serde_json::{Value, json};
 use crate::db::Account;
 use crate::models::ProviderId;
 use crate::oauth::antigravity_ide_node_ua;
-use crate::providers::local_llm::LocalLlmManager;
 use crate::proxy::ProxyPool;
 use crate::translator::{
     CanonicalRequest, WireFormat, to_antigravity_envelope, to_claude_messages, to_openai_chat,
@@ -40,14 +37,9 @@ pub async fn dispatch_to_provider(
     account: Option<&Account>,
     req: &CanonicalRequest,
     proxies: &ProxyPool,
-    local_llm: &LocalLlmManager,
 ) -> Result<UpstreamDispatch> {
     let proxy_url = account.and_then(|a| a.proxy_url.as_deref());
-    let (client, proxy_used) = if provider == ProviderId::LocalLlm && proxy_url.is_none() {
-        (proxies.client_for(None)?.0, None)
-    } else {
-        proxies.client_for(proxy_url)?
-    };
+    let (client, proxy_used) = proxies.client_for(proxy_url)?;
 
     match provider {
         ProviderId::Claude => {
@@ -383,24 +375,15 @@ pub async fn dispatch_to_provider(
             })
         }
 
-        ProviderId::LocalLlm => {
-            let lcfg = local_llm.config();
-            let base = account
-                .and_then(|a| a.base_url.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&lcfg.base_url)
-                .trim_end_matches('/');
-            let url = format!("{base}/chat/completions");
-            let api_key = account
-                .map(|a| a.access_token.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&lcfg.api_key);
+        ProviderId::OpenaiCompatible => {
+            let acct = account.ok_or_else(|| anyhow!("No OpenAI-compatible server configured"))?;
+            let url = format!("{}/chat/completions", server_base(acct)?);
             let body = to_openai_chat(req, model, req.stream, None);
             let mut rb = client.post(&url).header("Content-Type", "application/json");
-            if !api_key.trim().is_empty() {
-                rb = rb.header("Authorization", format!("Bearer {}", api_key.trim()));
+            if !acct.access_token.trim().is_empty() {
+                rb = rb.header("Authorization", format!("Bearer {}", acct.access_token.trim()));
             }
-            let response = rb.json(&body).send().await.context("local-llm upstream send")?;
+            let response = rb.json(&body).send().await.context("openai-compatible upstream send")?;
             Ok(UpstreamDispatch {
                 response,
                 upstream_format: WireFormat::OpenAiChat,
@@ -408,14 +391,72 @@ pub async fn dispatch_to_provider(
                 proxy_used,
             })
         }
+
+        ProviderId::AnthropicCompatible => {
+            let acct = account.ok_or_else(|| anyhow!("No Anthropic-compatible server configured"))?;
+            let url = format!("{}/messages", server_base(acct)?);
+            let body = to_claude_messages(req, model, req.stream, false);
+            let mut rb = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("anthropic-version", "2023-06-01");
+            if !acct.access_token.trim().is_empty() {
+                // the Anthropic header, and the bearer form some compatible servers expect instead
+                rb = rb
+                    .header("x-api-key", acct.access_token.trim())
+                    .header("Authorization", format!("Bearer {}", acct.access_token.trim()));
+            }
+            let response = rb.json(&body).send().await.context("anthropic-compatible upstream send")?;
+            Ok(UpstreamDispatch {
+                response,
+                upstream_format: WireFormat::ClaudeMessages,
+                upstream_streaming: req.stream,
+                proxy_used,
+            })
+        }
     }
+}
+
+/// A custom server's API root from its account: the address the user typed, with any trailing `/`, and any
+/// `/chat/completions`, `/messages` or `/models` they pasted, taken off (so both `http://host:8080/v1` and
+/// `http://host:8080/v1/chat/completions` work).
+pub fn server_base(acct: &Account) -> Result<String> {
+    let raw = acct
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Server '{}' has no address (Base URL)", acct.label))?;
+    let mut b = raw.trim_end_matches('/');
+    for suffix in ["/chat/completions", "/messages", "/models"] {
+        if let Some(x) = b.strip_suffix(suffix) {
+            b = x;
+            break;
+        }
+    }
+    Ok(b.trim_end_matches('/').to_string())
+}
+
+/// Request headers for reading a custom server's model list.
+fn server_models_request(client: &reqwest::Client, provider: ProviderId, acct: &Account) -> Result<reqwest::RequestBuilder> {
+    let mut rb = client.get(format!("{}/models", server_base(acct)?));
+    let key = acct.access_token.trim();
+    if !key.is_empty() {
+        rb = rb.header("Authorization", format!("Bearer {key}"));
+        if provider == ProviderId::AnthropicCompatible {
+            rb = rb.header("x-api-key", key);
+        }
+    }
+    if provider == ProviderId::AnthropicCompatible {
+        rb = rb.header("anthropic-version", "2023-06-01");
+    }
+    Ok(rb)
 }
 
 /// Lightweight connectivity/credential probe for an account row in the Dark Holo Web UI.
 pub async fn probe_account(
     acct: &Account,
     proxies: &ProxyPool,
-    local_llm: &LocalLlmManager,
 ) -> Result<Value> {
     let pid = ProviderId::parse(&acct.provider)
         .ok_or_else(|| anyhow!("Unknown provider {}", acct.provider))?;
@@ -497,15 +538,8 @@ pub async fn probe_account(
                 .send()
                 .await?
         }
-        ProviderId::LocalLlm => {
-            let lcfg = local_llm.config();
-            let base = acct
-                .base_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&lcfg.base_url)
-                .trim_end_matches('/');
-            client.get(format!("{base}/models")).send().await?
+        ProviderId::OpenaiCompatible | ProviderId::AnthropicCompatible => {
+            server_models_request(&client, pid, acct)?.send().await?
         }
     };
 
@@ -533,14 +567,9 @@ pub async fn fetch_provider_models(
     provider: ProviderId,
     account: Option<&Account>,
     proxies: &ProxyPool,
-    local_llm: &LocalLlmManager,
 ) -> Result<Vec<FetchedModel>> {
     let proxy_url = account.and_then(|a| a.proxy_url.as_deref());
-    let (client, _) = if provider == ProviderId::LocalLlm && proxy_url.is_none() {
-        proxies.client_for(None)?
-    } else {
-        proxies.client_for(proxy_url)?
-    };
+    let (client, _) = proxies.client_for(proxy_url)?;
 
     let resp = match provider {
         ProviderId::Claude => {
@@ -760,22 +789,12 @@ pub async fn fetch_provider_models(
             rb.send().await.context("openrouter fetch models")?
         }
 
-        ProviderId::LocalLlm => {
-            let lcfg = local_llm.config();
-            let base = account
-                .and_then(|a| a.base_url.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&lcfg.base_url)
-                .trim_end_matches('/');
-            let api_key = account
-                .map(|a| a.access_token.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&lcfg.api_key);
-            let mut rb = client.get(format!("{base}/models"));
-            if !api_key.trim().is_empty() {
-                rb = rb.header("Authorization", format!("Bearer {}", api_key.trim()));
-            }
-            rb.send().await.context("local-llm fetch models")?
+        ProviderId::OpenaiCompatible | ProviderId::AnthropicCompatible => {
+            let acct = account.ok_or_else(|| anyhow!("No server configured"))?;
+            server_models_request(&client, provider, acct)?
+                .send()
+                .await
+                .context("custom server fetch models")?
         }
     };
 
@@ -1120,5 +1139,42 @@ mod tests {
         });
         let o = parse_provider_models_json(ProviderId::OpencodeFree, &oa_val);
         assert_eq!(o.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod server_base_tests {
+    use super::*;
+
+    fn acct(base: &str) -> Account {
+        Account {
+            id: "t".into(),
+            provider: "openai-compatible".into(),
+            label: "strata".into(),
+            auth_type: "none".into(),
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at: None,
+            base_url: Some(base.into()),
+            proxy_url: None,
+            email: None,
+            extra_json: "{}".into(),
+            priority: 100,
+            enabled: true,
+            cooldown_until: 0,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn pasted_endpoints_and_slashes_come_off() {
+        for b in ["http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1/", "http://127.0.0.1:8080/v1/chat/completions",
+                  "http://127.0.0.1:8080/v1/models"] {
+            assert_eq!(server_base(&acct(b)).unwrap(), "http://127.0.0.1:8080/v1", "{b}");
+        }
+        assert_eq!(server_base(&acct("https://api.example.com/v1/messages")).unwrap(), "https://api.example.com/v1");
+        assert!(server_base(&acct("  ")).is_err());
     }
 }

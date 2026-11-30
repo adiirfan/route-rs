@@ -161,7 +161,6 @@
   <button data-tab="keys">API Keys</button>
   <button data-tab="providers">Providers &amp; OAuth</button>
   <button data-tab="routes">Fallback Routes</button>
-  <button data-tab="local">Local llama.cpp</button>
   <button data-tab="logs">Live Logs &amp; Test</button>
 </nav>
 
@@ -224,7 +223,8 @@
             <option value="">All Providers</option>
             <option value="fallback">Fallback Routes</option>
             <option value="opencode-free">OpenCode Free</option>
-            <option value="local-llm">llama.cpp / Local</option>
+            <option value="openai-compatible">OpenAI-Compatible Servers</option>
+            <option value="anthropic-compatible">Anthropic-Compatible Servers</option>
             <option value="claude">Claude</option>
             <option value="codex">Codex (OpenAI)</option>
             <option value="antigravity">Antigravity (Google)</option>
@@ -256,7 +256,8 @@
           <label>Provider</label>
           <select id="customModProvider">
             <option value="openrouter">OpenRouter</option>
-            <option value="local-llm">llama.cpp / Local</option>
+            <option value="openai-compatible">OpenAI-Compatible Server</option>
+            <option value="anthropic-compatible">Anthropic-Compatible Server</option>
             <option value="claude">Claude</option>
             <option value="codex">Codex</option>
             <option value="antigravity">Antigravity</option>
@@ -372,7 +373,7 @@
       <div class="row">
         <div class="col">
           <label>Provider</label>
-          <select id="addProvider">
+          <select id="addProvider" onchange="addProviderChanged()">
             <option value="openrouter">OpenRouter (API Key)</option>
             <option value="command-code">Command Code (API Key)</option>
             <option value="opencode-go">OpenCode Go (API Key)</option>
@@ -380,15 +381,16 @@
             <option value="claude">Claude (API Key or claude setup-token)</option>
             <option value="codex">Codex (Bearer Token)</option>
             <option value="antigravity">Antigravity (Bearer Token)</option>
-            <option value="local-llm">llama.cpp / Local LLM</option>
+            <option value="openai-compatible">OpenAI-Compatible Server (Strata, llama.cpp, vLLM, Ollama...)</option>
+            <option value="anthropic-compatible">Anthropic-Compatible Server (Messages API)</option>
           </select>
         </div>
-        <div class="col"><label>Label</label><input id="addLabel" placeholder="e.g. Main Key"></div>
+        <div class="col"><label id="addLabelLabel">Label</label><input id="addLabel" placeholder="e.g. Main Key"></div>
         <div class="col"><label>Priority (lower = first)</label><input id="addPriority" type="number" value="100"></div>
       </div>
       <div class="row" style="margin-top:10px">
-        <div class="col"><label>API Key / Token</label><input id="addToken" type="password" placeholder="sk-... (optional for local-llm)"></div>
-        <div class="col"><label>Custom Base URL (optional)</label><input id="addBaseUrl" placeholder="Leave blank for default"></div>
+        <div class="col"><label>API Key / Token</label><input id="addToken" type="password" placeholder="sk-..."></div>
+        <div class="col"><label id="addBaseUrlLabel">Custom Base URL (optional)</label><input id="addBaseUrl" placeholder="Leave blank for default"></div>
         <div class="col"><label>Upstream Proxy URL (optional)</label><input id="addProxyUrl" placeholder="http://... or socks5h://..."></div>
       </div>
       <div style="margin-top:12px"><button class="btn primary" onclick="addAccount()">Save Account</button></div>
@@ -412,7 +414,7 @@
       <div class="row">
         <div class="col" style="max-width:260px"><label>Alias Name (client model)</label><input id="routeAlias" placeholder="e.g. smart"></div>
         <div class="col"><label>Ordered Targets (comma or newline separated: provider/model)</label>
-          <input id="routeTargets" placeholder="claude/claude-sonnet-4-6, antigravity/claude-sonnet-4-6, openrouter/anthropic/claude-sonnet-4, local-llm/local">
+          <input id="routeTargets" placeholder="claude/claude-sonnet-4-6, antigravity/claude-sonnet-4-6, openrouter/anthropic/claude-sonnet-4, strata/qwen3.8-flash-next-abliterated-iq3_sal">
         </div>
         <div style="padding-top:18px"><button class="btn primary" onclick="saveRoute()">Save Route</button></div>
       </div>
@@ -423,40 +425,6 @@
         <thead><tr><th>Alias</th><th>Fallback Chain (tried in order)</th><th>Actions</th></tr></thead>
         <tbody id="routesBody"></tbody>
       </table>
-    </div>
-  </section>
-
-  <!-- LOCAL LLAMA.CPP -->
-  <section id="tab-local" class="tab">
-    <div class="card">
-      <h3>llama.cpp / Ollama / LM Studio Backend</h3>
-      <div class="row" style="margin-bottom:12px">
-        <span class="pill" id="localReachPill">Checking...</span>
-        <span class="pill" id="localProcPill">Managed: stopped</span>
-        <span style="color:var(--muted);font-family:var(--mono);font-size:12px" id="localModelsList"></span>
-      </div>
-      <div class="row">
-        <div class="col"><label>OpenAI-Compat Base URL</label><input id="locBaseUrl" placeholder="http://127.0.0.1:8080/v1"></div>
-        <div class="col"><label>Optional API Key</label><input id="locApiKey" type="password" placeholder="Optional"></div>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <div class="col"><label>llama-server Binary Path</label><input id="locBin" placeholder="llama-server"></div>
-        <div class="col"><label>.gguf Model File Path (for managed start)</label><input id="locModel" placeholder="C:\models\qwen2.5-coder-7b-q4_k_m.gguf"></div>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <div class="col"><label>Bind Host</label><input id="locHost" value="127.0.0.1"></div>
-        <div class="col"><label>Port</label><input id="locPort" type="number" value="8080"></div>
-        <div class="col"><label>Context Size (-c)</label><input id="locCtx" type="number" value="8192"></div>
-        <div class="col"><label>GPU Layers (-ngl)</label><input id="locNgl" type="number" value="-1"></div>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <div class="col"><label>Extra llama-server Args</label><input id="locExtra" placeholder="--flash-attn --parallel 2"></div>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn primary" onclick="saveLocalCfg()">Save Config</button>
-        <button class="btn" onclick="startLocal()">Start Managed llama-server</button>
-        <button class="btn danger" onclick="stopLocal()">Stop Managed</button>
-      </div>
     </div>
   </section>
 
@@ -488,7 +456,8 @@
             <option value="command-code">command-code</option>
             <option value="opencode-go">opencode-go</option>
             <option value="openrouter">openrouter</option>
-            <option value="local-llm">local-llm</option>
+            <option value="openai-compatible">openai-compatible</option>
+            <option value="anthropic-compatible">anthropic-compatible</option>
           </select>
           <button class="btn sm danger" onclick="clearLogs()">Clear</button>
         </div>
@@ -711,7 +680,8 @@ ANTHROPIC_AUTH_TOKEN=${shownKey}
 # Other providers (<provider>/<model>):
 #   claude/claude-sonnet-4-6  |  codex/gpt-5.4  |  antigravity/gemini-3-flash
 #   command-code/gpt-5.4      |  opencode-go/glm-5.3  |  openrouter/openai/gpt-4.1
-#   local-llm/local           |  or any alias defined in Fallback Routes`;
+#   <server name>/<model> for your own OpenAI- or Anthropic-compatible servers (e.g. strata/qwen3.8)
+#   or any alias defined in Fallback Routes`;
 
   document.getElementById('kpiReqs').textContent = stats.total_requests;
   const rate = stats.total_requests > 0 ? Math.round((stats.success_requests / stats.total_requests) * 100) : 100;
@@ -865,7 +835,7 @@ async function toggleRequireApiKey() {
 }
 
 const PROVIDER_ORDER = [
-  'fallback', 'opencode-free', 'local-llm', 'claude', 'codex',
+  'fallback', 'opencode-free', 'openai-compatible', 'anthropic-compatible', 'claude', 'codex',
   'antigravity', 'command-code', 'opencode-go', 'openrouter'
 ];
 
@@ -956,10 +926,12 @@ function renderModels() {
 
   const groups = new Map();
   for (const m of list) {
-    if (!groups.has(m.provider)) {
-      groups.set(m.provider, { provider: m.provider, name: m.provider_name, ready: m.provider_ready, items: [] });
+    // each custom server is its own group (its provider_name carries the server name)
+    const key = (m.provider === 'openai-compatible' || m.provider === 'anthropic-compatible') ? m.provider_name : m.provider;
+    if (!groups.has(key)) {
+      groups.set(key, { provider: m.provider, name: m.provider_name, ready: m.provider_ready, items: [] });
     }
-    groups.get(m.provider).items.push(m);
+    groups.get(key).items.push(m);
   }
   const sorted = [...groups.values()].sort((a, b) => {
     if (a.ready !== b.ready) return a.ready ? -1 : 1;
@@ -984,7 +956,7 @@ function renderModels() {
         ? '<span class="pill holo">CUSTOM</span>'
         : m.source === 'synced'
           ? '<span class="pill holo">LIVE</span>'
-          : (m.source === 'local' ? '<span class="pill holo">LOCAL LIVE</span>' : '');
+          : '';
       const encId = encodeURIComponent(m.id);
       return `<div style="border:1px solid var(--border);background:${m.enabled ? '#0f0f0f' : '#0b0b0b'};opacity:${m.enabled ? '1' : '0.72'};padding:10px 12px;margin-bottom:8px">
         <div class="row" style="justify-content:space-between;margin-bottom:6px">
@@ -1210,6 +1182,19 @@ async function completeOAuth() {
   } catch (e) { toast('Exchange failed: ' + e.message); }
 }
 
+// A custom server's label is its name in model names (<name>/<model>), and its address is required
+function addProviderChanged() {
+  const p = document.getElementById('addProvider').value;
+  const custom = p === 'openai-compatible' || p === 'anthropic-compatible';
+  document.getElementById('addLabelLabel').textContent = custom ? 'Server Name (models become <name>/<model>)' : 'Label';
+  document.getElementById('addLabel').placeholder = custom ? 'e.g. strata' : 'e.g. Main Key';
+  document.getElementById('addBaseUrlLabel').textContent = custom ? 'Server Address (Base URL)' : 'Custom Base URL (optional)';
+  document.getElementById('addBaseUrl').placeholder = custom
+    ? (p === 'openai-compatible' ? 'http://127.0.0.1:8080/v1' : 'https://api.example.com/v1')
+    : 'Leave blank for default';
+  document.getElementById('addToken').placeholder = custom ? 'API key (optional)' : 'sk-...';
+}
+
 async function addAccount() {
   try {
     await api('/api/accounts', {
@@ -1281,67 +1266,6 @@ async function delRoute(alias) {
   await api('/api/routes/' + alias, { method: 'DELETE' });
   loadRoutes();
   loadModels().catch(()=>{});
-}
-
-async function loadLocal() {
-  const st = await api('/api/local-llm');
-  const c = st.config;
-  document.getElementById('locBaseUrl').value = c.base_url || '';
-  document.getElementById('locApiKey').value = c.api_key || '';
-  document.getElementById('locBin').value = c.binary_path || 'llama-server';
-  document.getElementById('locModel').value = c.model_path || '';
-  document.getElementById('locHost').value = c.host || '127.0.0.1';
-  document.getElementById('locPort').value = c.port || 8080;
-  document.getElementById('locCtx').value = c.ctx_size || 8192;
-  document.getElementById('locNgl').value = c.gpu_layers ?? -1;
-  document.getElementById('locExtra').value = c.extra_args || '';
-
-  const rp = document.getElementById('localReachPill');
-  rp.className = 'pill ' + (st.reachable ? 'ok' : 'warn');
-  rp.textContent = st.reachable ? 'REACHABLE' : 'OFFLINE';
-
-  const pp = document.getElementById('localProcPill');
-  pp.className = 'pill ' + (st.managed_running ? 'holo' : '');
-  pp.textContent = st.managed_running ? `MANAGED PID ${st.managed_pid}` : 'MANAGED: STOPPED';
-
-  document.getElementById('localModelsList').textContent = st.discovered_models.length
-    ? 'Models: ' + st.discovered_models.join(', ')
-    : (st.last_error || '');
-}
-
-async function saveLocalCfg() {
-  try {
-    await api('/api/local-llm', {
-      method: 'POST',
-      body: JSON.stringify({
-        base_url: document.getElementById('locBaseUrl').value.trim(),
-        api_key: document.getElementById('locApiKey').value.trim(),
-        binary_path: document.getElementById('locBin').value.trim(),
-        model_path: document.getElementById('locModel').value.trim(),
-        host: document.getElementById('locHost').value.trim(),
-        port: parseInt(document.getElementById('locPort').value || '8080', 10),
-        ctx_size: parseInt(document.getElementById('locCtx').value || '8192', 10),
-        gpu_layers: parseInt(document.getElementById('locNgl').value || '-1', 10),
-        extra_args: document.getElementById('locExtra').value.trim(),
-        auto_start: false
-      })
-    });
-    toast('Local LLM config saved');
-    loadLocal();
-  } catch (e) { toast('Error: ' + e.message); }
-}
-async function startLocal() {
-  try {
-    await saveLocalCfg();
-    const r = await api('/api/local-llm/start', { method: 'POST' });
-    toast('Started llama-server (PID ' + r.pid + ')');
-    setTimeout(loadLocal, 1500);
-  } catch (e) { toast('Start failed: ' + e.message); }
-}
-async function stopLocal() {
-  await api('/api/local-llm/stop', { method: 'POST' });
-  toast('Stopped managed llama-server');
-  loadLocal();
 }
 
 function renderLogs() {
@@ -1482,7 +1406,6 @@ function refreshAll() {
   loadKeys().catch(()=>{});
   loadAccounts().catch(()=>{});
   loadRoutes().catch(()=>{});
-  loadLocal().catch(()=>{});
   loadLogs().catch(()=>{});
 }
 
