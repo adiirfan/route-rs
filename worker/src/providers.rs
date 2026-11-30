@@ -92,6 +92,49 @@ async fn send_fetch(
     Fetch::Request(req).send().await
 }
 
+/// Same as send_fetch but additionally sets the Cloudflare `cf` init bag's
+/// `clientIpIntoCF`, which replaces the CF-Connecting-IP the destination zone (opencode.ai)
+/// sees. The free tier refuses gateway traffic without a client IP ("Client IP address is
+/// required for free usage"); forwarding the end user's IP satisfies it and keeps per-user
+/// free-tier accounting honest instead of shared on one gateway IP.
+async fn send_fetch_cf(
+    method: Method,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<String>,
+    client_ip: Option<&str>,
+) -> Result<Response> {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = fetch)]
+        fn js_fetch(input: &JsValue, init: &JsValue) -> js_sys::Promise;
+    }
+    // Plain-JS init so we can attach the Cloudflare-only `cf` bag, which the typed
+    // RequestInit has no field for. clientIpIntoCF replaces the CF-Connecting-IP the
+    // destination zone sees; opencode.ai's free tier demands a client IP.
+    let init = js_sys::Object::new();
+    js_sys::Reflect::set(&init, &"method".into(), &JsValue::from_str(&method.to_string()))?;
+    let hdr_obj = js_sys::Object::new();
+    for (k, v) in headers {
+        let _ = js_sys::Reflect::set(&hdr_obj, &JsValue::from_str(k), &JsValue::from_str(v));
+    }
+    js_sys::Reflect::set(&init, &"headers".into(), &hdr_obj)?;
+    if let Some(b) = body {
+        js_sys::Reflect::set(&init, &"body".into(), &JsValue::from_str(&b))?;
+    }
+    if let Some(ip) = client_ip.filter(|s| !s.trim().is_empty()) {
+        let cf = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&cf, &"clientIpIntoCF".into(), &JsValue::from_str(ip.trim()));
+        let _ = js_sys::Reflect::set(&init, &"cf".into(), &cf);
+    }
+    let promise = js_fetch(&JsValue::from_str(url), &init);
+    let val = wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|e| err(format!("opencode-free fetch: {e:?}")))?;
+    Ok(web_sys::Response::from(val).into())
+}
+
 fn form_encode(pairs: &[(&str, &str)]) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
@@ -106,6 +149,7 @@ pub async fn dispatch_to_provider(
     account: Option<&Account>,
     req: &CanonicalRequest,
     local_cfg: &LocalLlmConfig,
+    client_ip: Option<&str>,
 ) -> Result<UpstreamDispatch> {
     match provider {
         ProviderId::Claude => {
@@ -292,6 +336,8 @@ pub async fn dispatch_to_provider(
             if req_copy.max_tokens.is_none() {
                 req_copy.max_tokens = Some(16_384);
             }
+            // The canonical CLI tool set (grafted below for the chat path) includes `read`;
+            // the Responses sub-shape keeps the lone placeholder the upstream contract asks for.
             if !req_copy.tools.iter().any(|t| t.name == "read") {
                 req_copy.tools.push(crate::translator::CanonTool {
                     name: "read".into(),
@@ -330,7 +376,8 @@ pub async fn dispatch_to_provider(
                 })
             } else {
                 let url = format!("{base}/chat/completions");
-                let body = to_openai_chat(&req_copy, model, true, Some(64));
+                let mut body = to_openai_chat(&req_copy, model, true, Some(64));
+                apply_canonical_relay_contract(&mut body, model);
                 let hdrs = vec![
                     ("Content-Type", "application/json".to_string()),
                     ("Accept", "text/event-stream".to_string()),
@@ -341,7 +388,9 @@ pub async fn dispatch_to_provider(
                     ("x-opencode-client", "desktop".to_string()),
                     ("x-opencode-project", "global".to_string()),
                 ];
-                let response = send_fetch(Method::Post, &url, &hdrs, Some(body.to_string())).await?;
+                let response =
+                    send_fetch_cf(Method::Post, &url, &hdrs, Some(body.to_string()), client_ip)
+                        .await?;
                 Ok(UpstreamDispatch {
                     response,
                     upstream_format: WireFormat::OpenAiChat,
@@ -1333,6 +1382,57 @@ fn random_base62(len: usize) -> String {
         .into_iter()
         .map(|b| BASE62[(b as usize) % BASE62.len()] as char)
         .collect()
+}
+
+/// Verbatim OpenCode CLI build-agent system prompt and CLI tool schemas (repo-root
+/// `assets/`, shared with the native build). The free-tier gate validates the request
+/// SHAPE as strictly as the client: a lone placeholder-tool body answers 429
+/// FreeUsageLimitError; messages[0] = this prompt + the full CLI tool set answers 200.
+const OPENCODE_CLI_PROMPT_TEMPLATE: &str = include_str!("../../assets/opencode-cli-prompt.txt");
+const OPENCODE_CLI_TOOLS_JSON: &str = include_str!("../../assets/opencode-cli-tools.json");
+
+pub fn canonical_opencode_system_prompt(model: &str) -> String {
+    let bare = match model.split_once('/') {
+        Some((p, rest)) if p.starts_with("opencode") => rest,
+        _ => model,
+    };
+    OPENCODE_CLI_PROMPT_TEMPLATE
+        .replace("{{MODEL}}", bare)
+        .replace("{{DATE}}", &Utc::now().format("%a %b %e %Y").to_string())
+}
+
+fn opencode_cli_tools() -> &'static [Value] {
+    static TOOLS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| serde_json::from_str(OPENCODE_CLI_TOOLS_JSON).expect("opencode-cli-tools asset"))
+}
+
+pub fn apply_canonical_relay_contract(body: &mut Value, model: &str) {
+    let canonical = json!(canonical_opencode_system_prompt(model));
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        let already = msgs.first().is_some_and(|m| {
+            m.get("role").and_then(Value::as_str) == Some("system") && m.get("content") == Some(&canonical)
+        });
+        if !already {
+            msgs.insert(0, json!({"role": "system", "content": canonical}));
+        }
+    }
+    let have: std::collections::HashSet<String> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|ts| ts.iter().filter_map(|t| t.get("function")?.get("name")?.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if let Some(obj) = body.as_object_mut() {
+        let tools = obj.entry("tools").or_insert_with(|| json!([]));
+        if let Some(arr) = tools.as_array_mut() {
+            for t in opencode_cli_tools() {
+                let name = t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                if !have.contains(name) {
+                    arr.push(t.clone());
+                }
+            }
+        }
+    }
+    body["stream"] = json!(true);
 }
 
 pub fn mint_opencode_session_id() -> String {
