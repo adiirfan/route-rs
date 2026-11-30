@@ -48,7 +48,7 @@ jobs:
             artifact: route-rs-linux-aarch64-musl
             bin: route-rs
             tool: cross
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: route-rs-macos-aarch64
             bin: route-rs

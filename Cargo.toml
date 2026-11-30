@@ -1,6 +1,6 @@
 [package]
 name = "route-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Lean cross-platform Rust AI gateway: OpenAI/Claude/Responses inference proxy, OAuth login, llama.cpp local LLM, SQLite/JSONL logging, and Dark Holo Web UI."
 license = "MIT"
