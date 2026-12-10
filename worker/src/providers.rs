@@ -291,6 +291,8 @@ pub async fn dispatch_to_provider(
             if req_copy.max_tokens.is_none() {
                 req_copy.max_tokens = Some(16_384);
             }
+            let session_id = mint_opencode_session_id();
+            let request_id = mint_opencode_request_id();
             if is_claude_model {
                 let url = format!("{base}/messages");
                 let body = to_claude_messages(&req_copy, model, req.stream, false);
@@ -299,6 +301,11 @@ pub async fn dispatch_to_provider(
                     ("Authorization", format!("Bearer {}", acct.access_token)),
                     ("x-api-key", acct.access_token.clone()),
                     ("Anthropic-Version", "2023-06-01".to_string()),
+                    ("User-Agent", "opencode/1.18.31".to_string()),
+                    ("x-opencode-session", session_id),
+                    ("x-opencode-request", request_id),
+                    ("x-opencode-client", "desktop".to_string()),
+                    ("x-opencode-project", "global".to_string()),
                 ];
                 let response = send_fetch(Method::Post, &url, &hdrs, Some(body.to_string())).await?;
                 Ok(UpstreamDispatch {
@@ -312,6 +319,11 @@ pub async fn dispatch_to_provider(
                 let hdrs = vec![
                     ("Content-Type", "application/json".to_string()),
                     ("Authorization", format!("Bearer {}", acct.access_token)),
+                    ("User-Agent", "opencode/1.18.31".to_string()),
+                    ("x-opencode-session", session_id),
+                    ("x-opencode-request", request_id),
+                    ("x-opencode-client", "desktop".to_string()),
+                    ("x-opencode-project", "global".to_string()),
                 ];
                 let response = send_fetch(Method::Post, &url, &hdrs, Some(body.to_string())).await?;
                 Ok(UpstreamDispatch {

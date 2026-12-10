@@ -202,6 +202,8 @@ pub async fn dispatch_to_provider(
             if req_copy.max_tokens.is_none() {
                 req_copy.max_tokens = Some(16_384);
             }
+            let session_id = mint_opencode_session_id();
+            let request_id = mint_opencode_request_id();
             if is_claude_model {
                 let url = format!("{base}/messages");
                 let body = to_claude_messages(&req_copy, model, req.stream, false);
@@ -211,6 +213,11 @@ pub async fn dispatch_to_provider(
                     .header("Authorization", format!("Bearer {}", acct.access_token))
                     .header("x-api-key", &acct.access_token)
                     .header("Anthropic-Version", "2023-06-01")
+                    .header("User-Agent", "opencode/1.18.31")
+                    .header("x-opencode-session", &session_id)
+                    .header("x-opencode-request", &request_id)
+                    .header("x-opencode-client", "desktop")
+                    .header("x-opencode-project", "global")
                     .json(&body)
                     .send()
                     .await
@@ -228,6 +235,11 @@ pub async fn dispatch_to_provider(
                     .post(&url)
                     .header("Content-Type", "application/json")
                     .header("Authorization", format!("Bearer {}", acct.access_token))
+                    .header("User-Agent", "opencode/1.18.31")
+                    .header("x-opencode-session", &session_id)
+                    .header("x-opencode-request", &request_id)
+                    .header("x-opencode-client", "desktop")
+                    .header("x-opencode-project", "global")
                     .json(&body)
                     .send()
                     .await
