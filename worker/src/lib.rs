@@ -33,8 +33,8 @@ use crate::providers::{
     probe_account, start_oauth_flow,
 };
 use crate::translator::{
-    ClientSseEncoder, CollectedResponse, WireFormat, format_client_json, parse_client_request,
-    parse_upstream_json, parse_upstream_sse,
+    ClientSseEncoder, CollectedResponse, WireFormat, format_client_json, is_sampling_param_error,
+    parse_client_request, parse_upstream_json, parse_upstream_sse,
 };
 
 const WEBUI_HTML: &str = include_str!("../../src/webui/index.html");
@@ -665,7 +665,7 @@ async fn run_inference(
     let mut last_provider = String::from("none");
     let mut last_resolved = requested_model.clone();
 
-    for cand in candidates {
+    'candidates: for cand in candidates {
         last_provider = cand.provider.as_str().to_string();
         last_resolved = cand.model.clone();
 
@@ -678,32 +678,50 @@ async fn run_inference(
                         .set_account_cooldown(&a.id, Utc::now().timestamp() + 120, Some(&msg))
                         .await;
                     last_err = msg;
-                    continue;
+                    continue 'candidates;
                 }
             },
             None => None,
         };
 
         let client_ip = req.headers().get("CF-Connecting-IP").ok().flatten();
-        let mut dispatch = match dispatch_to_provider(
-            cand.provider,
-            &cand.model,
-            fresh_account.as_ref(),
-            &canon,
-            client_ip.as_deref(),
-        )
-        .await
-        {
-            Ok(d) => d,
-            Err(e) => {
-                last_err = e.to_string();
+        let mut stripped_req: Option<crate::translator::CanonicalRequest> = None;
+        let mut dispatch = loop {
+            let active_req = stripped_req.as_ref().unwrap_or(&canon);
+            let mut d = match dispatch_to_provider(
+                cand.provider,
+                &cand.model,
+                fresh_account.as_ref(),
+                active_req,
+                client_ip.as_deref(),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue 'candidates;
+                }
+            };
+
+            let up_status = d.response.status_code();
+            if (200..300).contains(&up_status) {
+                break d;
+            }
+
+            let err_body = d.response.text().await.unwrap_or_default();
+            if up_status == 400
+                && stripped_req.is_none()
+                && (canon.temperature.is_some() || canon.top_p.is_some())
+                && is_sampling_param_error(&err_body)
+            {
+                let mut r = canon.clone();
+                r.temperature = None;
+                r.top_p = None;
+                stripped_req = Some(r);
                 continue;
             }
-        };
 
-        let up_status = dispatch.response.status_code();
-        if !(200..300).contains(&up_status) {
-            let err_body = dispatch.response.text().await.unwrap_or_default();
             last_status = up_status;
             last_err = format!("{} HTTP {}: {}", cand.provider.as_str(), up_status, err_body);
             if let Some(a) = &fresh_account
@@ -718,10 +736,10 @@ async fn run_inference(
                 && matches!(up_status, 400 | 404)
                 && err_body.to_ascii_lowercase().contains("not found");
             if up_status == 400 && !missing_model {
-                break;
+                break 'candidates;
             }
-            continue;
-        }
+            continue 'candidates;
+        };
 
         if let Some(a) = &fresh_account
             && (a.cooldown_until > 0 || a.last_error.is_some())

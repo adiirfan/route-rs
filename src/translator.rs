@@ -651,12 +651,7 @@ pub fn to_openai_chat(
     if let Some(mt) = req.max_tokens {
         out["max_tokens"] = json!(mt);
     }
-    if let Some(t) = req.temperature {
-        out["temperature"] = json!(t);
-    }
-    if let Some(p) = req.top_p {
-        out["top_p"] = json!(p);
-    }
+    apply_sampling_params(&mut out, model, req.temperature, req.top_p, "top_p");
     if let Some(eff) = &req.reasoning_effort {
         out["reasoning_effort"] = json!(eff);
     }
@@ -741,19 +736,7 @@ pub fn to_claude_messages(
     if !sys_blocks.is_empty() {
         out["system"] = Value::Array(sys_blocks);
     }
-    // Opus 4.7+ rejects non-default temperature/top_p; omit them for 4.7+/5.x models.
-    let strip_sampling = model.contains("opus-4-7")
-        || model.contains("opus-4-8")
-        || model.contains("opus-5")
-        || model.contains("fable-5");
-    if !strip_sampling {
-        if let Some(t) = req.temperature {
-            out["temperature"] = json!(t);
-        }
-        if let Some(p) = req.top_p {
-            out["top_p"] = json!(p);
-        }
-    }
+    apply_sampling_params(&mut out, model, req.temperature, req.top_p, "top_p");
     if let Some(eff) = &req.reasoning_effort {
         out["output_config"] = json!({ "effort": eff });
     }
@@ -900,12 +883,7 @@ pub fn to_antigravity_envelope(
     if let Some(mt) = req.max_tokens {
         gen_cfg["maxOutputTokens"] = json!(mt);
     }
-    if let Some(t) = req.temperature {
-        gen_cfg["temperature"] = json!(t);
-    }
-    if let Some(p) = req.top_p {
-        gen_cfg["topP"] = json!(p);
-    }
+    apply_sampling_params(&mut gen_cfg, model, req.temperature, req.top_p, "topP");
 
     let mut inner = json!({
         "contents": contents,
@@ -934,6 +912,108 @@ pub fn to_antigravity_envelope(
         "requestType": "agent",
         "request": inner
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeSamplingPolicy {
+    Passthrough,
+    SingleParam,
+    StripAll,
+}
+
+fn claude_model_tail(model: &str) -> Option<String> {
+    let lower = model.trim().to_ascii_lowercase();
+    let seg = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if let Some(idx) = seg.find("claude") {
+        return Some(seg[idx..].to_string());
+    }
+    if seg.starts_with("opus-")
+        || seg.starts_with("sonnet-")
+        || seg.starts_with("haiku-")
+        || seg.starts_with("fable-")
+    {
+        return Some(seg.to_string());
+    }
+    None
+}
+
+fn parse_claude_version(tail: &str) -> Option<(u32, u32)> {
+    let tokens: Vec<&str> = tail
+        .split(['-', '.', '_', '@', ':', '/'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        if (1..=2).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit()) {
+            let major = tok.parse::<u32>().ok()?;
+            let minor = tokens
+                .get(i + 1)
+                .filter(|t| (1..=2).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|t| t.parse::<u32>().ok())
+                .unwrap_or(0);
+            return Some((major, minor));
+        }
+    }
+    None
+}
+
+/// Returns how sampling parameters (`temperature`, `top_p`, `top_k`) should be handled for `model`.
+pub fn claude_sampling_policy(model: &str) -> ClaudeSamplingPolicy {
+    let Some(tail) = claude_model_tail(model) else {
+        return ClaudeSamplingPolicy::Passthrough;
+    };
+    match parse_claude_version(&tail) {
+        Some((major, minor)) if major > 4 || (major == 4 && minor >= 7) => {
+            ClaudeSamplingPolicy::StripAll
+        }
+        Some(_) => ClaudeSamplingPolicy::SingleParam,
+        None => ClaudeSamplingPolicy::StripAll,
+    }
+}
+
+fn apply_sampling_params(
+    out: &mut Value,
+    model: &str,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    top_p_key: &str,
+) {
+    match claude_sampling_policy(model) {
+        ClaudeSamplingPolicy::StripAll => {}
+        ClaudeSamplingPolicy::SingleParam => {
+            if let Some(t) = temperature.filter(|v| v.is_finite()) {
+                out["temperature"] = json!(t.clamp(0.0, 1.0));
+            } else if let Some(p) = top_p.filter(|v| v.is_finite()) {
+                out[top_p_key] = json!(p.clamp(0.0, 1.0));
+            }
+        }
+        ClaudeSamplingPolicy::Passthrough => {
+            if let Some(t) = temperature.filter(|v| v.is_finite()) {
+                out["temperature"] = json!(t);
+            }
+            if let Some(p) = top_p.filter(|v| v.is_finite()) {
+                out[top_p_key] = json!(p);
+            }
+        }
+    }
+}
+
+/// Detects HTTP 400 error bodies caused by rejected/deprecated sampling parameters (`temperature`, `top_p`, `top_k`).
+pub fn is_sampling_param_error(err_body: &str) -> bool {
+    let lower = err_body.to_ascii_lowercase();
+    let mentions_param = lower.contains("temperature")
+        || lower.contains("top_p")
+        || lower.contains("top_k")
+        || lower.contains("topp")
+        || lower.contains("topk");
+    let mentions_rejection = lower.contains("deprecated")
+        || lower.contains("cannot both be specified")
+        || lower.contains("not supported")
+        || lower.contains("does not support")
+        || lower.contains("unsupported")
+        || lower.contains("must not be specified")
+        || lower.contains("may only be set")
+        || lower.contains("not allowed");
+    mentions_param && mentions_rejection
 }
 
 fn clamp_name(name: &str, max_len: Option<usize>) -> String {
@@ -1921,5 +2001,136 @@ mod tests {
         assert!(joined.contains("event: message_stop"));
         assert_eq!(col.input_tokens, 12);
         assert_eq!(col.output_tokens, 4);
+    }
+
+    #[test]
+    fn claude_sampling_strips_4_7_and_5_x_models() {
+        let req = parse_client_request(
+            WireFormat::OpenAiChat,
+            &json!({
+                "model": "claude/claude-sonnet-5-5",
+                "temperature": 0.9,
+                "top_p": 0.95,
+                "top_k": 40,
+                "messages": [{ "role": "user", "content": "Hi" }]
+            }),
+        );
+        for m in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5",
+            "claude-fable-5-2",
+            "anthropic/claude-sonnet-5.5",
+            "claude-sonnet-latest",
+        ] {
+            let claude_payload = to_claude_messages(&req, m, false, false);
+            assert!(claude_payload.get("temperature").is_none(), "{m} kept temperature");
+            assert!(claude_payload.get("top_p").is_none(), "{m} kept top_p");
+            assert!(claude_payload.get("top_k").is_none(), "{m} kept top_k");
+
+            let oai_payload = to_openai_chat(&req, m, false, None);
+            assert!(oai_payload.get("temperature").is_none(), "{m} oai kept temperature");
+            assert!(oai_payload.get("top_p").is_none(), "{m} oai kept top_p");
+            assert!(oai_payload.get("top_k").is_none(), "{m} oai kept top_k");
+        }
+
+        let agy_payload = to_antigravity_envelope(
+            &req,
+            "claude-opus-5-5-high",
+            "proj-1",
+            "antigravity/hub/3.0.0",
+        );
+        let gen_cfg = &agy_payload["request"]["generationConfig"];
+        assert!(gen_cfg.get("temperature").is_none());
+        assert!(gen_cfg.get("topP").is_none());
+        assert!(gen_cfg.get("topK").is_none());
+    }
+
+    #[test]
+    fn claude_4_6_and_legacy_send_only_one_sampling_param_and_clamp() {
+        let both_req = parse_client_request(
+            WireFormat::ClaudeMessages,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 1024,
+                "temperature": 1.4,
+                "top_p": 0.95,
+                "top_k": 40,
+                "messages": [{ "role": "user", "content": "Hi" }]
+            }),
+        );
+        for m in [
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            let payload = to_claude_messages(&both_req, m, false, false);
+            assert_eq!(payload["temperature"], 1.0, "{m} should clamp temp to 1.0");
+            assert!(payload.get("top_p").is_none(), "{m} must omit top_p when temperature is set");
+            assert!(payload.get("top_k").is_none(), "{m} must never emit top_k");
+        }
+
+        let top_p_only = parse_client_request(
+            WireFormat::OpenAiChat,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "top_p": 0.9,
+                "top_k": 30,
+                "messages": [{ "role": "user", "content": "Hi" }]
+            }),
+        );
+        let payload = to_claude_messages(&top_p_only, "claude-sonnet-4-6", false, false);
+        assert!(payload.get("temperature").is_none());
+        assert_eq!(payload["top_p"], 0.9);
+        assert!(payload.get("top_k").is_none());
+    }
+
+    #[test]
+    fn non_claude_models_preserve_both_sampling_params() {
+        let req = parse_client_request(
+            WireFormat::OpenAiChat,
+            &json!({
+                "model": "qwen3.6-plus",
+                "temperature": 1.3,
+                "top_p": 0.92,
+                "messages": [{ "role": "user", "content": "Hi" }]
+            }),
+        );
+        for m in ["qwen3.6-plus", "minimax-m3", "gpt-5.4"] {
+            let oai = to_openai_chat(&req, m, false, None);
+            assert_eq!(oai["temperature"], 1.3);
+            assert_eq!(oai["top_p"], 0.92);
+        }
+        let claude_style = to_claude_messages(&req, "qwen3.6-plus", false, false);
+        assert_eq!(claude_style["temperature"], 1.3);
+        assert_eq!(claude_style["top_p"], 0.92);
+
+        let agy = to_antigravity_envelope(&req, "gemini-3-flash", "proj", "ua");
+        assert_eq!(agy["request"]["generationConfig"]["temperature"], 1.3);
+        assert_eq!(agy["request"]["generationConfig"]["topP"], 0.92);
+    }
+
+    #[test]
+    fn sampling_param_error_detection() {
+        assert!(is_sampling_param_error(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}"#
+        ));
+        assert!(is_sampling_param_error(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"`top_k` is deprecated for this model."}}"#
+        ));
+        assert!(is_sampling_param_error(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` and `top_p` cannot both be specified for this model. Please use only one."}}"#
+        ));
+        assert!(!is_sampling_param_error(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.1.100 does not support this model; version 2.1.280 or newer is required."}}"#
+        ));
+        assert!(!is_sampling_param_error(r#"{"error":{"message":"model not found"}}"#));
     }
 }

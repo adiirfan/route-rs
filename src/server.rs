@@ -31,8 +31,8 @@ use crate::oauth::OAuthManager;
 use crate::providers::{dispatch_to_provider, fetch_provider_models, probe_account};
 use crate::proxy::{ProxyPool, cooldown_secs_for_status, resolve_candidates};
 use crate::translator::{
-    ClientSseEncoder, CollectedResponse, WireFormat, format_client_json, parse_client_request,
-    parse_upstream_json, parse_upstream_sse,
+    ClientSseEncoder, CollectedResponse, WireFormat, format_client_json, is_sampling_param_error,
+    parse_client_request, parse_upstream_json, parse_upstream_sse,
 };
 
 const WEBUI_HTML: &str = include_str!("webui/index.html");
@@ -651,7 +651,7 @@ async fn run_inference(
     let mut last_provider = String::from("none");
     let mut last_resolved = requested_model.clone();
 
-    for cand in candidates {
+    'candidates: for cand in candidates {
         last_provider = cand.provider.as_str().to_string();
         last_resolved = cand.model.clone();
 
@@ -667,40 +667,64 @@ async fn run_inference(
                         Some(&msg),
                     );
                     last_err = msg;
-                    continue;
+                    continue 'candidates;
                 }
             },
             None => None,
         };
 
-        let dispatch = match dispatch_to_provider(
-            cand.provider,
-            &cand.model,
-            fresh_account.as_ref(),
-            &canon,
-            &st.proxies,
-        )
-        .await
-        {
-            Ok(d) => d,
-            Err(e) => {
-                last_err = e.to_string();
-                if let Some(a) = &fresh_account {
-                    let _ = st.db.set_account_cooldown(
-                        &a.id,
-                        Utc::now().timestamp() + 20,
-                        Some(&last_err),
-                    );
+        let mut stripped_req: Option<crate::translator::CanonicalRequest> = None;
+        let dispatch = loop {
+            let active_req = stripped_req.as_ref().unwrap_or(&canon);
+            let d = match dispatch_to_provider(
+                cand.provider,
+                &cand.model,
+                fresh_account.as_ref(),
+                active_req,
+                &st.proxies,
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    last_err = e.to_string();
+                    if let Some(a) = &fresh_account {
+                        let _ = st.db.set_account_cooldown(
+                            &a.id,
+                            Utc::now().timestamp() + 20,
+                            Some(&last_err),
+                        );
+                    }
+                    continue 'candidates;
                 }
+            };
+
+            let up_status = d.response.status();
+            if up_status.is_success() {
+                break d;
+            }
+
+            let err_body = d.response.text().await.unwrap_or_default();
+            if up_status.as_u16() == 400
+                && stripped_req.is_none()
+                && (canon.temperature.is_some() || canon.top_p.is_some())
+                && is_sampling_param_error(&err_body)
+            {
+                let mut r = canon.clone();
+                r.temperature = None;
+                r.top_p = None;
+                stripped_req = Some(r);
                 continue;
             }
-        };
 
-        let up_status = dispatch.response.status();
-        if !up_status.is_success() {
-            let err_body = dispatch.response.text().await.unwrap_or_default();
-            last_status = StatusCode::from_u16(up_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            last_err = format!("{} HTTP {}: {}", cand.provider.as_str(), up_status.as_u16(), err_body);
+            last_status =
+                StatusCode::from_u16(up_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            last_err = format!(
+                "{} HTTP {}: {}",
+                cand.provider.as_str(),
+                up_status.as_u16(),
+                err_body
+            );
             if let Some(a) = &fresh_account
                 && let Some(cd) = cooldown_secs_for_status(up_status.as_u16())
             {
@@ -714,10 +738,10 @@ async fn run_inference(
                 && matches!(up_status.as_u16(), 400 | 404)
                 && err_body.to_ascii_lowercase().contains("not found");
             if up_status.as_u16() == 400 && !missing_model {
-                break;
+                break 'candidates;
             }
-            continue;
-        }
+            continue 'candidates;
+        };
 
         // Clear any prior error on success.
         if let Some(a) = &fresh_account

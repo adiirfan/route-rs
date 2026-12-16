@@ -271,7 +271,7 @@ impl OAuthManager {
             .get("https://api.anthropic.com/api/claude_cli/bootstrap")
             .header("Authorization", format!("Bearer {access_token}"))
             .header("Accept", "application/json")
-            .header("User-Agent", "claude-cli/2.1.100 (external, cli)")
+            .header("User-Agent", "claude-cli/2.1.348 (external, cli)")
             .header("anthropic-beta", "oauth-2025-04-20")
             .send()
             .await
