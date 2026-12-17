@@ -35,7 +35,7 @@ use crate::translator::{
     parse_client_request, parse_upstream_json, parse_upstream_sse,
 };
 
-const WEBUI_HTML: &str = include_str!("webui/index.html");
+const WEBUI_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/webui_index.html.gz"));
 
 #[derive(Clone)]
 pub struct AppState {
@@ -44,6 +44,7 @@ pub struct AppState {
     pub logs: Arc<LogHub>,
     pub proxies: Arc<ProxyPool>,
     pub oauth: Arc<OAuthManager>,
+    pub tunnels: Arc<crate::tunnel::TunnelManager>,
     pub started_at: i64,
 }
 
@@ -71,6 +72,13 @@ pub fn build_router(state: AppState) -> Router {
         // Admin API for Dark Holo Web UI
         .route("/api/info", get(api_info))
         .route("/api/settings", get(api_get_settings).post(api_set_settings))
+        .route("/api/tunnels", get(api_get_tunnels))
+        .route("/api/tunnels/cloudflare", post(api_set_cloudflare_tunnel))
+        .route("/api/tunnels/tailscale", post(api_set_tailscale_tunnel))
+        .route(
+            "/api/tunnels/tailscale/reset-identity",
+            post(api_reset_tailscale_identity),
+        )
         .route("/api/keys", get(api_list_keys).post(api_create_key))
         .route("/api/keys/{id}", patch(api_patch_key).delete(api_delete_key))
         .route("/api/models", get(api_list_models))
@@ -95,8 +103,54 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn serve_webui() -> Html<&'static str> {
-    Html(WEBUI_HTML)
+async fn serve_webui(headers: HeaderMap) -> Response {
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',').any(|part| {
+                let mut tokens = part.trim().split(';');
+                let enc = tokens.next().unwrap_or("").trim();
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                for param in tokens {
+                    if let Some(q) = param.trim().strip_prefix("q=")
+                        && q.trim().parse::<f32>().ok() == Some(0.0)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+        })
+        .unwrap_or(false);
+
+    if accepts_gzip {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            WEBUI_HTML_GZ,
+        )
+            .into_response();
+    }
+
+    let mut decoder = flate2::read::GzDecoder::new(WEBUI_HTML_GZ);
+    let mut html = Vec::with_capacity(WEBUI_HTML_GZ.len() * 4);
+    if std::io::Read::read_to_end(&mut decoder, &mut html).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
@@ -148,7 +202,8 @@ fn check_gateway_auth(st: &AppState, headers: &HeaderMap, fmt: WireFormat) -> Re
         {
             return Ok(());
         }
-        if st.db.verify_gateway_key(tok).ok().flatten().is_some() {
+        if let Some(key_id) = st.db.check_gateway_key_id(tok) {
+            st.logs.record_key_hit(key_id);
             return Ok(());
         }
     }
@@ -1072,10 +1127,129 @@ async fn api_set_settings(
     .into_response()
 }
 
+async fn api_get_tunnels(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    Json(st.tunnels.snapshot()).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateCloudflareReq {
+    mode: String,
+    token: Option<String>,
+    clear_token: Option<bool>,
+    transport: Option<String>,
+}
+
+async fn api_set_cloudflare_tunnel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateCloudflareReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let existing = st.tunnels.effective_cf_config();
+    let token = if req.clear_token == Some(true) {
+        None
+    } else if let Some(t) = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t.to_string())
+    } else {
+        existing.token
+    };
+    let transport = req
+        .transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(existing.transport);
+
+    let next = crate::db::CloudflareStoredConfig {
+        mode: req.mode,
+        token,
+        transport,
+    };
+    match st.tunnels.apply_cloudflare(next).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateTailscaleReq {
+    enabled: bool,
+    hostname: Option<String>,
+    port: Option<u16>,
+    auth_key: Option<String>,
+    clear_auth_key: Option<bool>,
+    control_url: Option<String>,
+}
+
+async fn api_set_tailscale_tunnel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateTailscaleReq>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let existing = st.tunnels.effective_ts_config();
+    let hostname = req
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(existing.hostname);
+    let port = req.port.filter(|&p| p > 0).unwrap_or(existing.port);
+    let auth_key = if req.clear_auth_key == Some(true) {
+        None
+    } else if let Some(k) = req.auth_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k.to_string())
+    } else {
+        existing.auth_key
+    };
+    let control_url = req
+        .control_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(existing.control_url);
+
+    let next = crate::db::TailscaleStoredConfig {
+        enabled: req.enabled,
+        hostname,
+        port,
+        auth_key,
+        control_url,
+    };
+    match st.tunnels.apply_tailscale(next).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn api_reset_tailscale_identity(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    match st.tunnels.reset_tailscale_identity().await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
 async fn api_list_keys(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    st.logs.flush();
     match st.db.list_gateway_keys() {
         Ok(keys) => Json(json!({
             "require_api_key": st.db.get_require_api_key(),
@@ -1488,6 +1662,7 @@ async fn api_stats(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    st.logs.flush();
     match st.db.stats() {
         Ok(s) => Json(s).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
@@ -1910,6 +2085,7 @@ async fn api_list_logs(
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    st.logs.flush();
     let prov = q.provider.as_deref().filter(|s| !s.trim().is_empty());
     match st.db.list_logs(q.limit.unwrap_or(100), prov, false) {
         Ok(logs) => Json(logs).into_response(),
@@ -1925,6 +2101,7 @@ async fn api_get_log(
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    st.logs.flush();
     match st.db.get_log(&id) {
         Ok(Some(log)) => Json(log).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Log not found" }))).into_response(),
@@ -1936,6 +2113,7 @@ async fn api_clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Respo
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    st.logs.flush();
     match st.db.clear_logs() {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
@@ -1959,5 +2137,72 @@ async fn api_logs_stream(State(st): State<AppState>, headers: HeaderMap) -> Resp
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod webui_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    #[tokio::test]
+    async fn serve_webui_returns_gzip_when_accepted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        let resp = serve_webui(headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded = String::new();
+        GzDecoder::new(&body[..]).read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, include_str!("webui/index.html"));
+    }
+
+    #[tokio::test]
+    async fn serve_webui_returns_plain_html_without_accept_encoding() {
+        let resp = serve_webui(HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            include_str!("webui/index.html")
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_webui_respects_gzip_q_zero() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0"));
+        let resp = serve_webui(headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            include_str!("webui/index.html")
+        );
+    }
 }
 

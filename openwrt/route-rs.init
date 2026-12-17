@@ -1,0 +1,77 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/route-rs
+
+start_service() {
+	config_load route-rs
+
+	local enabled host port data_dir log_dir low_ram log_payloads log_jsonl max_log_rows
+	local api_key admin_token proxy
+	local ts_enabled ts_hostname ts_port ts_auth_key ts_identity ts_control_url
+	local cf_token cf_quick cf_transport
+	config_get_bool enabled main enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get host main host "192.168.1.1"
+	config_get port main port "20128"
+	config_get data_dir main data_dir "/srv/route-rs"
+	config_get log_dir main log_dir "/tmp/route-rs"
+	config_get_bool low_ram main low_ram 1
+	config_get_bool log_payloads main log_payloads 0
+	config_get_bool log_jsonl main log_jsonl 0
+	config_get max_log_rows main max_log_rows "500"
+	config_get api_key main api_key ""
+	config_get admin_token main admin_token ""
+	config_get proxy main proxy ""
+	config_get_bool ts_enabled main ts_enabled 0
+	config_get ts_hostname main ts_hostname "route-rs"
+	config_get ts_port main ts_port "$port"
+	config_get ts_auth_key main ts_auth_key ""
+	config_get ts_identity main ts_identity ""
+	config_get ts_control_url main ts_control_url ""
+	config_get cf_token main cf_token ""
+	config_get_bool cf_quick main cf_quick 0
+	config_get cf_transport main cf_transport "auto"
+
+	mkdir -p "$data_dir"
+	[ "$log_jsonl" -eq 1 ] && mkdir -p "$log_dir"
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param env \
+		"ROUTE_HOST=$host" \
+		"ROUTE_PORT=$port" \
+		"ROUTE_DATA_DIR=$data_dir" \
+		"ROUTE_LOG_DIR=$log_dir" \
+		"ROUTE_LOW_RAM=$low_ram" \
+		"ROUTE_LOG_PAYLOADS=$log_payloads" \
+		"ROUTE_LOG_JSONL=$log_jsonl" \
+		"ROUTE_MAX_LOG_ROWS=$max_log_rows" \
+		${api_key:+"ROUTE_API_KEY=$api_key"} \
+		${admin_token:+"ROUTE_ADMIN_TOKEN=$admin_token"} \
+		${proxy:+"ROUTE_UPSTREAM_PROXY=$proxy"} \
+		$([ "$ts_enabled" -eq 1 ] && echo "ROUTE_TS_ENABLED=true") \
+		${ts_hostname:+"ROUTE_TS_HOSTNAME=$ts_hostname"} \
+		${ts_port:+"ROUTE_TS_PORT=$ts_port"} \
+		${ts_auth_key:+"ROUTE_TS_AUTH_KEY=$ts_auth_key"} \
+		${ts_identity:+"ROUTE_TS_IDENTITY=$ts_identity"} \
+		${ts_control_url:+"ROUTE_TS_CONTROL_URL=$ts_control_url"} \
+		${cf_token:+"ROUTE_CF_TOKEN=$cf_token"} \
+		$([ "$cf_quick" -eq 1 ] && echo "ROUTE_CF_QUICK=true") \
+		${cf_transport:+"ROUTE_CF_TRANSPORT=$cf_transport"} \
+		"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt" \
+		"SSL_CERT_DIR=/etc/ssl/certs"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "route-rs"
+	procd_add_interface_trigger "interface.*.up" "lan" /etc/init.d/route-rs reload
+}

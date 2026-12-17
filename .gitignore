@@ -1,4 +1,5 @@
 /target
+/dist
 /worker/target
 /worker/build
 /worker/dist

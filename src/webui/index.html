@@ -159,6 +159,7 @@
   <button class="active" data-tab="overview">Overview</button>
   <button data-tab="models">Models</button>
   <button data-tab="keys">API Keys</button>
+  <button data-tab="tunnels">Remote Access</button>
   <button data-tab="providers">Providers &amp; OAuth</button>
   <button data-tab="routes">Fallback Routes</button>
   <button data-tab="logs">Live Logs &amp; Test</button>
@@ -321,6 +322,109 @@
     <div class="card">
       <h3>Active Gateway Keys</h3>
       <div id="keysBody" style="color:var(--muted)">Loading keys...</div>
+    </div>
+  </section>
+
+  <!-- REMOTE ACCESS (CLOUDFLARE + TAILSCALE) -->
+  <section id="tab-tunnels" class="tab">
+    <div id="lanDisabledNotice" class="card" style="display:none;border-color:rgba(255,187,51,0.45)">
+      <div style="color:var(--amber);font-size:12px">
+        <b>Tunnel-only mode active:</b> LAN binding is disabled (<code>ROUTE_HOST=none</code>), so at least one remote tunnel must remain active.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="border:none;margin:0;padding:0">Cloudflare Tunnel (Public HTTPS)</h3>
+        <span class="pill" id="cfStatusPill">LOADING</span>
+      </div>
+      <div id="cfUnsupportedBox" style="display:none;color:var(--muted);font-size:12px">
+        Cloudflare Tunnel is not compiled into this binary (<code>-lan</code> or edge worker). Install the <code>-full</code> binary to configure Cloudflare Tunnel here.
+      </div>
+      <div id="cfFormWrap">
+        <div class="row">
+          <div class="col">
+            <label>Mode</label>
+            <select id="cfMode" onchange="onCfModeChange()">
+              <option value="off">Off (Disabled)</option>
+              <option value="quick">Quick Tunnel (Free *.trycloudflare.com)</option>
+              <option value="named">Named Tunnel (Permanent Domain via Token)</option>
+            </select>
+          </div>
+          <div class="col">
+            <label>Edge Transport</label>
+            <select id="cfTransport">
+              <option value="auto">Auto (QUIC -> HTTP/2)</option>
+              <option value="quic">QUIC (UDP)</option>
+              <option value="h2">HTTP/2 (TCP, firewall-friendly)</option>
+            </select>
+          </div>
+        </div>
+        <div id="cfTokenRow" class="row" style="margin-top:10px;display:none">
+          <div class="col">
+            <label>Cloudflare Zero Trust Tunnel Token <span id="cfTokenSavedHint" style="color:var(--green);text-transform:none"></span></label>
+            <input id="cfToken" type="password" autocomplete="off" placeholder="Paste eyJ... token (Zero Trust -> Networks -> Tunnels)">
+          </div>
+          <div style="padding-top:18px;display:none" id="cfClearTokenWrap">
+            <button class="btn sm danger" id="cfClearTokenBtn" onclick="clearCfToken()">Clear Token</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;gap:6px">
+          <button class="btn primary" onclick="saveCloudflare()">Save &amp; Apply</button>
+          <button class="btn sm danger" onclick="stopCloudflare()">Stop Tunnel</button>
+        </div>
+        <div id="cfLiveBox" style="margin-top:12px;font-size:12px;color:var(--muted)"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="border:none;margin:0;padding:0">Tailscale Mesh (Private Tailnet)</h3>
+        <span class="pill" id="tsStatusPill">LOADING</span>
+      </div>
+      <div id="tsUnsupportedBox" style="display:none;color:var(--muted);font-size:12px">
+        Tailscale Mesh is not compiled into this binary (<code>-lan</code> or edge worker). Install the <code>-full</code> binary to configure Tailscale Mesh here.
+      </div>
+      <div id="tsFormWrap">
+        <div class="row">
+          <div class="col">
+            <label>Status</label>
+            <select id="tsEnabled">
+              <option value="false">Off (Disabled)</option>
+              <option value="true">Enabled (Join Tailnet)</option>
+            </select>
+          </div>
+          <div class="col">
+            <label>Node Hostname</label>
+            <input id="tsHostname" placeholder="route-rs">
+          </div>
+          <div class="col" style="max-width:140px">
+            <label>Tailnet Port</label>
+            <input id="tsPort" type="number" min="1" max="65535" value="20128">
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <div class="col">
+            <label>Pre-Auth Key (optional) <span id="tsKeySavedHint" style="color:var(--green);text-transform:none"></span></label>
+            <input id="tsAuthKey" type="password" autocomplete="off" placeholder="tskey-auth-... (leave blank for interactive browser login)">
+          </div>
+          <div style="padding-top:18px;display:none" id="tsClearKeyWrap">
+            <button class="btn sm danger" id="tsClearKeyBtn" onclick="clearTsAuthKey()">Clear Key</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <div class="col">
+            <label>Control Server URL (Headscale supported)</label>
+            <input id="tsControlUrl" placeholder="https://controlplane.tailscale.com">
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;gap:6px">
+          <button class="btn primary" onclick="saveTailscale()">Save &amp; Apply</button>
+          <button class="btn sm danger" onclick="stopTailscale()">Stop Tailscale</button>
+          <button class="btn sm" onclick="resetTailscaleIdentity()">Reset Node Identity</button>
+        </div>
+        <div id="tsLiveBox" style="margin-top:12px;font-size:12px;color:var(--muted)"></div>
+      </div>
     </div>
   </section>
 
@@ -502,6 +606,9 @@ let modelsCache = [];
 let modelsSummary = { total: 0, enabled: 0, shown_in_inference: 0 };
 let logEventSource = null;
 let authState = { auth_required: false, authenticated: true };
+let tunnelsPollTimer = null;
+let tunnelsFormLoaded = false;
+let tunnelsCache = null;
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -552,6 +659,11 @@ function showLoginGate(errMsg = '') {
     try { logEventSource.close(); } catch {}
     logEventSource = null;
   }
+  if (tunnelsPollTimer) {
+    clearInterval(tunnelsPollTimer);
+    tunnelsPollTimer = null;
+  }
+  tunnelsFormLoaded = false;
   const gate = document.getElementById('loginGate');
   const errEl = document.getElementById('loginError');
   const outBtn = document.getElementById('logoutBtn');
@@ -649,6 +761,18 @@ function switchTab(tabId) {
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + tabId));
   try { history.replaceState(null, '', '#' + tabId); } catch {}
+  if (tunnelsPollTimer) {
+    clearInterval(tunnelsPollTimer);
+    tunnelsPollTimer = null;
+  }
+  if (tabId === 'tunnels') {
+    loadTunnels(false);
+    tunnelsPollTimer = setInterval(() => {
+      if (authState.authenticated && document.getElementById('tab-tunnels')?.classList.contains('active')) {
+        loadTunnels(false);
+      }
+    }, 3000);
+  }
 }
 
 document.querySelectorAll('nav button').forEach(btn => {
@@ -1404,9 +1528,252 @@ function refreshAll() {
   loadInfoAndStats().catch(()=>{});
   loadModels().catch(()=>{});
   loadKeys().catch(()=>{});
+  loadTunnels(true).catch(()=>{});
   loadAccounts().catch(()=>{});
   loadRoutes().catch(()=>{});
   loadLogs().catch(()=>{});
+}
+
+function setStatusPill(el, state) {
+  if (!el) return;
+  const labels = {
+    connected: ['CONNECTED', 'ok'],
+    starting: ['CONNECTING...', 'holo'],
+    needs_login: ['NEEDS LOGIN', 'warn'],
+    error: ['ERROR', 'err'],
+    unsupported: ['UNSUPPORTED', 'warn'],
+    stopped: ['STOPPED', ''],
+  };
+  const [label, cls] = labels[state] || [String(state || 'UNKNOWN').toUpperCase(), ''];
+  el.textContent = label;
+  el.className = 'pill' + (cls ? ' ' + cls : '');
+}
+
+function onCfModeChange() {
+  const mode = document.getElementById('cfMode')?.value || 'off';
+  const row = document.getElementById('cfTokenRow');
+  if (row) row.style.display = mode === 'named' ? '' : 'none';
+}
+
+function renderTunnels(data, forceSyncForm = false) {
+  if (!data) return;
+  tunnelsCache = data;
+  const lanNote = document.getElementById('lanDisabledNotice');
+  if (lanNote) lanNote.style.display = data.lan_disabled ? 'block' : 'none';
+
+  const cf = data.cloudflare || {};
+  setStatusPill(document.getElementById('cfStatusPill'), cf.state);
+  document.getElementById('cfUnsupportedBox').style.display = cf.supported ? 'none' : 'block';
+  document.getElementById('cfFormWrap').style.display = cf.supported ? '' : 'none';
+  if (cf.supported) {
+    if (forceSyncForm || !tunnelsFormLoaded) {
+      document.getElementById('cfMode').value = cf.mode || 'off';
+      document.getElementById('cfTransport').value = cf.transport || 'auto';
+      onCfModeChange();
+    }
+    document.getElementById('cfTokenSavedHint').textContent = cf.token_set
+      ? '(saved — leave blank to keep current)'
+      : '';
+    document.getElementById('cfClearTokenWrap').style.display = cf.token_set ? '' : 'none';
+
+    const cfParts = [];
+    if (cf.quick_url) {
+      const u = esc(cf.quick_url);
+      cfParts.push(`<div class="row" style="gap:6px;margin-bottom:6px">
+        <span style="color:var(--green)">Quick URL:</span>
+        <a href="${u}" target="_blank" rel="noopener" style="color:var(--holo);font-family:var(--mono)">${u}</a>
+        <button class="btn sm" onclick="copyText(tunnelsCache?.cloudflare?.quick_url, 'Quick URL copied')">Copy URL</button>
+        <button class="btn sm" onclick="copyText((tunnelsCache?.cloudflare?.quick_url || '') + '/v1', '/v1 base copied')">Copy /v1</button>
+      </div>`);
+    }
+    if (Array.isArray(cf.hostnames) && cf.hostnames.length) {
+      cfParts.push(...cf.hostnames.map((h, i) => {
+        const u = 'https://' + esc(h);
+        return `<div class="row" style="gap:6px;margin-bottom:6px">
+          <span style="color:var(--green)">Routed URL:</span>
+          <a href="${u}" target="_blank" rel="noopener" style="color:var(--holo);font-family:var(--mono)">${u}</a>
+          <button class="btn sm" onclick="copyText('https://' + (tunnelsCache?.cloudflare?.hostnames?.[${i}] || ''), 'URL copied')">Copy URL</button>
+          <button class="btn sm" onclick="copyText('https://' + (tunnelsCache?.cloudflare?.hostnames?.[${i}] || '') + '/v1', '/v1 base copied')">Copy /v1</button>
+        </div>`;
+      }));
+    } else if (cf.mode === 'named' && cf.state === 'connected') {
+      cfParts.push('<div style="color:var(--green)">Connected to Cloudflare Edge. Traffic routes according to your Zero Trust tunnel public hostname rules.</div>');
+    } else if (cf.state === 'starting') {
+      cfParts.push('<div>Connecting to Cloudflare Edge...</div>');
+    }
+    if (cf.last_error) {
+      cfParts.push(`<div style="color:var(--red);font-family:var(--mono);margin-top:4px">${esc(cf.last_error)}</div>`);
+    }
+    document.getElementById('cfLiveBox').innerHTML = cfParts.join('');
+  }
+
+  const ts = data.tailscale || {};
+  setStatusPill(document.getElementById('tsStatusPill'), ts.state);
+  document.getElementById('tsUnsupportedBox').style.display = ts.supported ? 'none' : 'block';
+  document.getElementById('tsFormWrap').style.display = ts.supported ? '' : 'none';
+  if (ts.supported) {
+    if (forceSyncForm || !tunnelsFormLoaded) {
+      document.getElementById('tsEnabled').value = ts.enabled ? 'true' : 'false';
+      document.getElementById('tsHostname').value = ts.hostname || 'route-rs';
+      document.getElementById('tsPort').value = String(ts.port || 20128);
+      document.getElementById('tsControlUrl').value = ts.control_url || 'https://controlplane.tailscale.com';
+    }
+    document.getElementById('tsKeySavedHint').textContent = ts.auth_key_set
+      ? '(saved — leave blank to keep current)'
+      : '';
+    document.getElementById('tsClearKeyWrap').style.display = ts.auth_key_set ? '' : 'none';
+
+    const tsParts = [];
+    if (ts.state === 'needs_login' && ts.login_url) {
+      const lu = esc(ts.login_url);
+      tsParts.push(`<div class="oauth-box" style="display:block;margin-top:0">
+        <div style="margin-bottom:8px;color:var(--text)"><b>Tailscale authorization required:</b> open the login link below in your browser to add this node to your tailnet (status checks automatically every 3s).</div>
+        <div class="row" style="gap:8px">
+          <a class="btn primary" style="text-decoration:none;display:inline-block" href="${lu}" target="_blank" rel="noopener">Open Tailscale Login</a>
+          <button class="btn sm" onclick="copyText(tunnelsCache?.tailscale?.login_url, 'Login link copied')">Copy Login Link</button>
+        </div>
+      </div>`);
+    }
+    if (Array.isArray(ts.addresses) && ts.addresses.length) {
+      tsParts.push(`<div style="color:var(--muted);margin-bottom:4px">MagicDNS: <code style="color:var(--holo)">http://${esc(ts.hostname || 'route-rs')}:${esc(ts.port || 20128)}/</code></div>`);
+      tsParts.push(...ts.addresses.map((addr, i) => {
+        const u = esc(addr);
+        return `<div class="row" style="gap:6px;margin-bottom:6px">
+          <span style="color:var(--green)">Tailnet URL:</span>
+          <a href="${u}" target="_blank" rel="noopener" style="color:var(--holo);font-family:var(--mono)">${u}</a>
+          <button class="btn sm" onclick="copyText(tunnelsCache?.tailscale?.addresses?.[${i}], 'Tailnet URL copied')">Copy URL</button>
+          <button class="btn sm" onclick="copyText((tunnelsCache?.tailscale?.addresses?.[${i}] || '') + '/v1', '/v1 base copied')">Copy /v1</button>
+        </div>`;
+      }));
+    } else if (ts.state === 'starting') {
+      tsParts.push('<div>Joining tailnet...</div>');
+    }
+    if (ts.identity_exists) {
+      tsParts.push('<div style="color:var(--muted);margin-top:4px">Node identity: persistent (<code>tailscale-identity.json</code>)</div>');
+    }
+    if (ts.last_error) {
+      tsParts.push(`<div style="color:var(--red);font-family:var(--mono);margin-top:4px">${esc(ts.last_error)}</div>`);
+    }
+    document.getElementById('tsLiveBox').innerHTML = tsParts.join('');
+  }
+  if (cf.supported || ts.supported) tunnelsFormLoaded = true;
+}
+
+async function loadTunnels(forceSyncForm = false) {
+  try {
+    const res = await fetch('/api/tunnels', { credentials: 'same-origin' });
+    if (res.status === 401) {
+      showLoginGate('Session expired — please sign in again.');
+      return;
+    }
+    if (res.status === 404) {
+      renderTunnels({
+        lan_disabled: false,
+        cloudflare: { supported: false, state: 'unsupported' },
+        tailscale: { supported: false, state: 'unsupported' },
+      }, false);
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json();
+    renderTunnels(data, forceSyncForm);
+  } catch {}
+}
+
+async function saveCloudflare() {
+  try {
+    const mode = document.getElementById('cfMode').value;
+    const transport = document.getElementById('cfTransport').value;
+    const tokInput = document.getElementById('cfToken');
+    const token = tokInput.value.trim();
+    const data = await api('/api/tunnels/cloudflare', {
+      method: 'POST',
+      body: JSON.stringify({ mode, transport, token: token || null })
+    });
+    tokInput.value = '';
+    renderTunnels(data, true);
+    toast(mode === 'off' ? 'Cloudflare Tunnel stopped' : 'Cloudflare Tunnel updated');
+  } catch (e) { toast('Cloudflare error: ' + e.message); }
+}
+
+async function stopCloudflare() {
+  try {
+    const data = await api('/api/tunnels/cloudflare', {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'off' })
+    });
+    renderTunnels(data, true);
+    toast('Cloudflare Tunnel stopped');
+  } catch (e) { toast('Cloudflare error: ' + e.message); }
+}
+
+async function clearCfToken() {
+  try {
+    const mode = tunnelsCache?.cloudflare?.mode === 'named' ? 'off' : (document.getElementById('cfMode').value === 'named' ? 'off' : document.getElementById('cfMode').value);
+    const data = await api('/api/tunnels/cloudflare', {
+      method: 'POST',
+      body: JSON.stringify({ mode, clear_token: true })
+    });
+    document.getElementById('cfToken').value = '';
+    renderTunnels(data, true);
+    toast('Cloudflare token cleared');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function saveTailscale() {
+  try {
+    const enabled = document.getElementById('tsEnabled').value === 'true';
+    const hostname = document.getElementById('tsHostname').value.trim();
+    const port = parseInt(document.getElementById('tsPort').value || '20128', 10) || 20128;
+    const keyInput = document.getElementById('tsAuthKey');
+    const auth_key = keyInput.value.trim();
+    const control_url = document.getElementById('tsControlUrl').value.trim();
+    const data = await api('/api/tunnels/tailscale', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled,
+        hostname: hostname || null,
+        port,
+        auth_key: auth_key || null,
+        control_url: control_url || null,
+      })
+    });
+    keyInput.value = '';
+    renderTunnels(data, true);
+    toast(enabled ? 'Tailscale Mesh updated' : 'Tailscale Mesh stopped');
+  } catch (e) { toast('Tailscale error: ' + e.message); }
+}
+
+async function stopTailscale() {
+  try {
+    const data = await api('/api/tunnels/tailscale', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: false })
+    });
+    renderTunnels(data, true);
+    toast('Tailscale Mesh stopped');
+  } catch (e) { toast('Tailscale error: ' + e.message); }
+}
+
+async function clearTsAuthKey() {
+  try {
+    const enabled = !!tunnelsCache?.tailscale?.enabled;
+    const data = await api('/api/tunnels/tailscale', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, clear_auth_key: true })
+    });
+    document.getElementById('tsAuthKey').value = '';
+    renderTunnels(data, true);
+    toast('Tailscale pre-auth key cleared');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function resetTailscaleIdentity() {
+  try {
+    const data = await api('/api/tunnels/tailscale/reset-identity', { method: 'POST', body: '{}' });
+    renderTunnels(data, true);
+    toast('Tailscale node identity reset');
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 async function bootApp() {

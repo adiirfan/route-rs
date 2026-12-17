@@ -1,8 +1,8 @@
 //! Bundled SQLite persistence for accounts, routes/combos, request logs, and settings.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -31,6 +31,44 @@ pub struct Account {
     pub last_error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudflareStoredConfig {
+    pub mode: String, // "off" | "quick" | "named"
+    pub token: Option<String>,
+    pub transport: String, // "auto" | "quic" | "h2"
+}
+
+impl Default for CloudflareStoredConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".into(),
+            token: None,
+            transport: "auto".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleStoredConfig {
+    pub enabled: bool,
+    pub hostname: String,
+    pub port: u16,
+    pub auth_key: Option<String>,
+    pub control_url: String,
+}
+
+impl Default for TailscaleStoredConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hostname: "route-rs".into(),
+            port: 20128,
+            auth_key: None,
+            control_url: "https://controlplane.tailscale.com".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -181,18 +219,59 @@ pub struct ProviderStat {
     pub avg_latency_ms: i64,
 }
 
+struct ReadCache {
+    dirty: bool,
+    require_api_key: bool,
+    opencode_free_enabled: bool,
+    gateway_keys: Vec<GatewayKey>,
+    routes: HashMap<String, FallbackRoute>,
+    disabled_models: HashSet<String>,
+    accounts_by_provider: HashMap<String, Vec<Account>>,
+    synced_model_ids: HashSet<String>,
+}
+
+impl ReadCache {
+    fn new_dirty() -> Self {
+        Self {
+            dirty: true,
+            require_api_key: true,
+            opencode_free_enabled: true,
+            gateway_keys: Vec::new(),
+            routes: HashMap::new(),
+            disabled_models: HashSet::new(),
+            accounts_by_provider: HashMap::new(),
+            synced_model_ids: HashSet::new(),
+        }
+    }
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
+    max_log_rows: usize,
+    cache: RwLock<ReadCache>,
 }
 
 impl Db {
+    #[allow(dead_code)]
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_options(path, false, 5000)
+    }
+
+    pub fn open_with_options(path: &Path, low_ram: bool, max_log_rows: usize) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create dir {parent:?}"))?;
         }
         let conn = Connection::open(path).with_context(|| format!("open sqlite {path:?}"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        if low_ram {
+            conn.pragma_update(None, "journal_mode", "TRUNCATE")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+            conn.pragma_update(None, "cache_size", -1024)?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
+            conn.pragma_update(None, "mmap_size", 0)?;
+        } else {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS accounts (
@@ -303,7 +382,113 @@ impl Db {
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            max_log_rows,
+            cache: RwLock::new(ReadCache::new_dirty()),
         })
+    }
+
+    fn invalidate_cache(&self) {
+        self.cache.write().unwrap().dirty = true;
+    }
+
+    fn ensure_cache(&self) -> Result<()> {
+        if !self.cache.read().unwrap().dirty {
+            return Ok(());
+        }
+        let mut cache = self.cache.write().unwrap();
+        if !cache.dirty {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+
+        let query_bool_setting = |key: &str| -> bool {
+            conn.query_row(
+                "SELECT value FROM kv_settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true)
+        };
+        cache.require_api_key = query_bool_setting("require_api_key");
+        cache.opencode_free_enabled = query_bool_setting("opencode_free_enabled");
+
+        cache.gateway_keys.clear();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, key_value, enabled, created_at, last_used_at, request_count
+                 FROM gateway_keys WHERE enabled = 1",
+            )?;
+            let rows = stmt.query_map([], row_to_gateway_key)?;
+            for r in rows {
+                cache.gateway_keys.push(r?);
+            }
+        }
+
+        cache.routes.clear();
+        {
+            let mut stmt = conn.prepare("SELECT alias, targets_json, updated_at FROM routes")?;
+            let rows = stmt.query_map([], |row| {
+                let alias: String = row.get(0)?;
+                let tj: String = row.get(1)?;
+                let updated_at: i64 = row.get(2)?;
+                let targets: Vec<String> = serde_json::from_str(&tj).unwrap_or_default();
+                Ok(FallbackRoute {
+                    alias,
+                    targets,
+                    updated_at,
+                })
+            })?;
+            for r in rows {
+                let route = r?;
+                cache.routes.insert(route.alias.clone(), route);
+            }
+        }
+
+        cache.disabled_models.clear();
+        {
+            let mut stmt = conn.prepare("SELECT model_id FROM model_visibility WHERE enabled = 0")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                cache.disabled_models.insert(r?);
+            }
+        }
+
+        cache.accounts_by_provider.clear();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, provider, label, auth_type, access_token, refresh_token, expires_at,
+                        base_url, proxy_url, email, extra_json, priority, enabled, cooldown_until,
+                        last_error, created_at, updated_at
+                 FROM accounts
+                 WHERE enabled = 1
+                 ORDER BY priority ASC, created_at ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_account)?;
+            for r in rows {
+                let acct = r?;
+                cache
+                    .accounts_by_provider
+                    .entry(acct.provider.clone())
+                    .or_default()
+                    .push(acct);
+            }
+        }
+
+        cache.synced_model_ids.clear();
+        {
+            let mut stmt = conn.prepare("SELECT full_id FROM synced_models")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                cache.synced_model_ids.insert(r?);
+            }
+        }
+
+        cache.dirty = false;
+        Ok(())
     }
 
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
@@ -324,21 +509,13 @@ impl Db {
     }
 
     pub fn list_provider_accounts(&self, provider: &str) -> Result<Vec<Account>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, provider, label, auth_type, access_token, refresh_token, expires_at,
-                    base_url, proxy_url, email, extra_json, priority, enabled, cooldown_until,
-                    last_error, created_at, updated_at
-             FROM accounts
-             WHERE provider = ?1 AND enabled = 1
-             ORDER BY priority ASC, created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![provider], row_to_account)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.ensure_cache()?;
+        let cache = self.cache.read().unwrap();
+        Ok(cache
+            .accounts_by_provider
+            .get(provider)
+            .cloned()
+            .unwrap_or_default())
     }
 
     pub fn get_account(&self, id: &str) -> Result<Option<Account>> {
@@ -407,6 +584,8 @@ impl Db {
                 acct.updated_at
             ],
         )?;
+        drop(conn);
+        self.invalidate_cache();
         Ok(acct)
     }
 
@@ -418,34 +597,45 @@ impl Db {
         expires_at: Option<i64>,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().unwrap();
-        if let Some(rt) = refresh_token {
-            conn.execute(
-                "UPDATE accounts SET access_token=?1, refresh_token=?2, expires_at=?3, last_error=NULL, updated_at=?4 WHERE id=?5",
-                params![access_token, rt, expires_at, now, id],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE accounts SET access_token=?1, expires_at=?2, last_error=NULL, updated_at=?3 WHERE id=?4",
-                params![access_token, expires_at, now, id],
-            )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(rt) = refresh_token {
+                conn.execute(
+                    "UPDATE accounts SET access_token=?1, refresh_token=?2, expires_at=?3, last_error=NULL, updated_at=?4 WHERE id=?5",
+                    params![access_token, rt, expires_at, now, id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE accounts SET access_token=?1, expires_at=?2, last_error=NULL, updated_at=?3 WHERE id=?4",
+                    params![access_token, expires_at, now, id],
+                )?;
+            }
         }
+        self.invalidate_cache();
         Ok(())
     }
 
     pub fn set_account_cooldown(&self, id: &str, cooldown_until: i64, err: Option<&str>) -> Result<()> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE accounts SET cooldown_until=?1, last_error=?2, updated_at=?3 WHERE id=?4",
-            params![cooldown_until, err, now, id],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE accounts SET cooldown_until=?1, last_error=?2, updated_at=?3 WHERE id=?4",
+                params![cooldown_until, err, now, id],
+            )?;
+        }
+        self.invalidate_cache();
         Ok(())
     }
 
     pub fn delete_account(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        let n = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?
+        };
+        if n > 0 {
+            self.invalidate_cache();
+        }
         Ok(n > 0)
     }
 
@@ -471,35 +661,22 @@ impl Db {
     }
 
     pub fn get_route(&self, alias: &str) -> Result<Option<FallbackRoute>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT alias, targets_json, updated_at FROM routes WHERE alias = ?1",
-            params![alias],
-            |row| {
-                let alias: String = row.get(0)?;
-                let tj: String = row.get(1)?;
-                let updated_at: i64 = row.get(2)?;
-                let targets: Vec<String> = serde_json::from_str(&tj).unwrap_or_default();
-                Ok(FallbackRoute {
-                    alias,
-                    targets,
-                    updated_at,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        self.ensure_cache()?;
+        Ok(self.cache.read().unwrap().routes.get(alias).cloned())
     }
 
     pub fn upsert_route(&self, alias: &str, targets: &[String]) -> Result<FallbackRoute> {
         let now = Utc::now().timestamp();
         let tj = serde_json::to_string(targets)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO routes (alias, targets_json, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(alias) DO UPDATE SET targets_json=excluded.targets_json, updated_at=excluded.updated_at",
-            params![alias, tj, now],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO routes (alias, targets_json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(alias) DO UPDATE SET targets_json=excluded.targets_json, updated_at=excluded.updated_at",
+                params![alias, tj, now],
+            )?;
+        }
+        self.invalidate_cache();
         Ok(FallbackRoute {
             alias: alias.to_string(),
             targets: targets.to_vec(),
@@ -508,48 +685,100 @@ impl Db {
     }
 
     pub fn delete_route(&self, alias: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM routes WHERE alias = ?1", params![alias])?;
+        let n = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("DELETE FROM routes WHERE alias = ?1", params![alias])?
+        };
+        if n > 0 {
+            self.invalidate_cache();
+        }
         Ok(n > 0)
     }
 
+    fn bind_and_insert_log(stmt: &mut rusqlite::Statement<'_>, log: &RequestLog) -> rusqlite::Result<()> {
+        stmt.execute(params![
+            log.id,
+            log.ts,
+            log.endpoint,
+            log.client_format,
+            log.requested_model,
+            log.provider,
+            log.resolved_model,
+            log.account_id,
+            log.account_label,
+            log.proxy_used,
+            log.status,
+            if log.stream { 1 } else { 0 },
+            log.latency_ms,
+            log.ttft_ms,
+            log.input_tokens,
+            log.output_tokens,
+            log.error,
+            log.request_body,
+            log.response_body
+        ])?;
+        Ok(())
+    }
+
+    fn trim_logs_conn(conn: &Connection, max_log_rows: usize) {
+        if max_log_rows > 0 {
+            let _ = conn.execute(
+                "DELETE FROM request_logs WHERE rowid NOT IN (
+                    SELECT rowid FROM request_logs ORDER BY ts DESC LIMIT ?1
+                 )",
+                params![max_log_rows as i64],
+            );
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn insert_log(&self, log: &RequestLog) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO request_logs (
                 id, ts, endpoint, client_format, requested_model, provider, resolved_model,
                 account_id, account_label, proxy_used, status, stream, latency_ms, ttft_ms,
                 input_tokens, output_tokens, error, request_body, response_body
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-            params![
-                log.id,
-                log.ts,
-                log.endpoint,
-                log.client_format,
-                log.requested_model,
-                log.provider,
-                log.resolved_model,
-                log.account_id,
-                log.account_label,
-                log.proxy_used,
-                log.status,
-                if log.stream { 1 } else { 0 },
-                log.latency_ms,
-                log.ttft_ms,
-                log.input_tokens,
-                log.output_tokens,
-                log.error,
-                log.request_body,
-                log.response_body
-            ],
         )?;
-        // Cap log table to 5,000 most recent rows so SQLite stays tiny across long runs.
-        conn.execute(
-            "DELETE FROM request_logs WHERE id IN (
-                SELECT id FROM request_logs ORDER BY ts DESC LIMIT -1 OFFSET 5000
-             )",
-            [],
-        )?;
+        Self::bind_and_insert_log(&mut stmt, log)?;
+        drop(stmt);
+        Self::trim_logs_conn(&conn, self.max_log_rows);
+        Ok(())
+    }
+
+    pub fn flush_write_batch(&self, logs: &[RequestLog], key_hits: &[(String, i64, i64)]) -> Result<()> {
+        if logs.is_empty() && key_hits.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        if !key_hits.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE gateway_keys
+                 SET last_used_at = MAX(COALESCE(last_used_at, 0), ?1),
+                     request_count = request_count + ?2
+                 WHERE id = ?3",
+            )?;
+            for (id, last_ts, delta) in key_hits {
+                stmt.execute(params![last_ts, delta, id])?;
+            }
+        }
+        if !logs.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO request_logs (
+                    id, ts, endpoint, client_format, requested_model, provider, resolved_model,
+                    account_id, account_label, proxy_used, status, stream, latency_ms, ttft_ms,
+                    input_tokens, output_tokens, error, request_body, response_body
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            )?;
+            for log in logs {
+                Self::bind_and_insert_log(&mut stmt, log)?;
+            }
+            drop(stmt);
+            Self::trim_logs_conn(&tx, self.max_log_rows);
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -712,21 +941,23 @@ impl Db {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, value],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+        }
+        self.invalidate_cache();
         Ok(())
     }
 
     pub fn get_opencode_free_enabled(&self) -> bool {
-        self.get_setting("opencode_free_enabled")
-            .ok()
-            .flatten()
-            .map(|v| v != "false" && v != "0")
-            .unwrap_or(true)
+        if self.ensure_cache().is_err() {
+            return true;
+        }
+        self.cache.read().unwrap().opencode_free_enabled
     }
 
     pub fn set_opencode_free_enabled(&self, enabled: bool) -> Result<()> {
@@ -734,15 +965,34 @@ impl Db {
     }
 
     pub fn get_require_api_key(&self) -> bool {
-        self.get_setting("require_api_key")
-            .ok()
-            .flatten()
-            .map(|v| v != "false" && v != "0")
-            .unwrap_or(true)
+        if self.ensure_cache().is_err() {
+            return true;
+        }
+        self.cache.read().unwrap().require_api_key
     }
 
     pub fn set_require_api_key(&self, enabled: bool) -> Result<()> {
         self.set_setting("require_api_key", if enabled { "true" } else { "false" })
+    }
+
+    pub fn get_cf_config(&self) -> Option<CloudflareStoredConfig> {
+        let raw = self.get_setting("tunnel_cloudflare").ok().flatten()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn set_cf_config(&self, cfg: &CloudflareStoredConfig) -> Result<()> {
+        let raw = serde_json::to_string(cfg)?;
+        self.set_setting("tunnel_cloudflare", &raw)
+    }
+
+    pub fn get_ts_config(&self) -> Option<TailscaleStoredConfig> {
+        let raw = self.get_setting("tunnel_tailscale").ok().flatten()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn set_ts_config(&self, cfg: &TailscaleStoredConfig) -> Result<()> {
+        let raw = serde_json::to_string(cfg)?;
+        self.set_setting("tunnel_tailscale", &raw)
     }
 
     pub fn generate_gateway_key_value() -> String {
@@ -809,31 +1059,60 @@ impl Db {
             last_used_at: None,
             request_count: 0,
         };
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO gateway_keys (id, name, key_value, enabled, created_at, last_used_at, request_count)
-             VALUES (?1, ?2, ?3, 1, ?4, NULL, 0)",
-            params![key.id, key.name, key.key_value, key.created_at],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO gateway_keys (id, name, key_value, enabled, created_at, last_used_at, request_count)
+                 VALUES (?1, ?2, ?3, 1, ?4, NULL, 0)",
+                params![key.id, key.name, key.key_value, key.created_at],
+            )?;
+        }
+        self.invalidate_cache();
         Ok(key)
     }
 
     pub fn set_gateway_key_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "UPDATE gateway_keys SET enabled = ?1 WHERE id = ?2",
-            params![if enabled { 1 } else { 0 }, id],
-        )?;
+        let n = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE gateway_keys SET enabled = ?1 WHERE id = ?2",
+                params![if enabled { 1 } else { 0 }, id],
+            )?
+        };
+        if n > 0 {
+            self.invalidate_cache();
+        }
         Ok(n > 0)
     }
 
     pub fn delete_gateway_key(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM gateway_keys WHERE id = ?1", params![id])?;
+        let n = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("DELETE FROM gateway_keys WHERE id = ?1", params![id])?
+        };
+        if n > 0 {
+            self.invalidate_cache();
+        }
         Ok(n > 0)
     }
 
+    /// Lock-free (cached) constant-time check against enabled gateway keys, returning the key ID.
+    pub fn check_gateway_key_id(&self, candidate: &str) -> Option<String> {
+        if candidate.is_empty() || self.ensure_cache().is_err() {
+            return None;
+        }
+        let cache = self.cache.read().unwrap();
+        let mut matched: Option<String> = None;
+        for k in &cache.gateway_keys {
+            if constant_time_eq(k.key_value.as_bytes(), candidate.as_bytes()) {
+                matched = Some(k.id.clone());
+            }
+        }
+        matched
+    }
+
     /// Constant-time check against enabled gateway keys; bumps `last_used_at` and `request_count`.
+    #[allow(dead_code)]
     pub fn verify_gateway_key(&self, candidate: &str) -> Result<Option<GatewayKey>> {
         if candidate.is_empty() {
             return Ok(None);
@@ -878,48 +1157,47 @@ impl Db {
     }
 
     pub fn is_model_enabled(&self, full_id: &str) -> bool {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT enabled FROM model_visibility WHERE model_id = ?1",
-            params![full_id],
-            |r| r.get::<_, i32>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .map(|v| v != 0)
-        .unwrap_or(true)
+        if self.ensure_cache().is_err() {
+            return true;
+        }
+        !self.cache.read().unwrap().disabled_models.contains(full_id)
     }
 
     pub fn set_model_enabled(&self, full_id: &str, enabled: bool) -> Result<()> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO model_visibility (model_id, enabled, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(model_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at",
-            params![full_id, if enabled { 1 } else { 0 }, now],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO model_visibility (model_id, enabled, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(model_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at",
+                params![full_id, if enabled { 1 } else { 0 }, now],
+            )?;
+        }
+        self.invalidate_cache();
         Ok(())
     }
 
     pub fn set_models_enabled_bulk(&self, full_ids: &[String], enabled: bool) -> Result<()> {
         let now = Utc::now().timestamp();
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO model_visibility (model_id, enabled, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(model_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at",
-            )?;
-            let flag = if enabled { 1 } else { 0 };
-            for id in full_ids {
-                let t = id.trim();
-                if !t.is_empty() {
-                    stmt.execute(params![t, flag, now])?;
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO model_visibility (model_id, enabled, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(model_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at",
+                )?;
+                let flag = if enabled { 1 } else { 0 };
+                for id in full_ids {
+                    let t = id.trim();
+                    if !t.is_empty() {
+                        stmt.execute(params![t, flag, now])?;
+                    }
                 }
             }
+            tx.commit()?;
         }
-        tx.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -978,9 +1256,13 @@ impl Db {
     }
 
     pub fn delete_custom_model(&self, full_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM custom_models WHERE full_id = ?1", params![full_id])?;
-        let _ = conn.execute("DELETE FROM model_visibility WHERE model_id = ?1", params![full_id]);
+        let n = {
+            let conn = self.conn.lock().unwrap();
+            let n = conn.execute("DELETE FROM custom_models WHERE full_id = ?1", params![full_id])?;
+            let _ = conn.execute("DELETE FROM model_visibility WHERE model_id = ?1", params![full_id]);
+            n
+        };
+        self.invalidate_cache();
         Ok(n > 0)
     }
 
@@ -1015,35 +1297,39 @@ impl Db {
         models: &[(String, String, Option<u32>)],
     ) -> Result<usize> {
         let now = Utc::now().timestamp();
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM synced_models WHERE provider = ?1", params![provider])?;
-        let mut inserted = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO synced_models
-                    (full_id, provider, model_id, name, context_length, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for (mid, name, ctx) in models {
-                let m = mid.trim();
-                if m.is_empty() {
-                    continue;
+        let inserted = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM synced_models WHERE provider = ?1", params![provider])?;
+            let mut inserted = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO synced_models
+                        (full_id, provider, model_id, name, context_length, synced_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (mid, name, ctx) in models {
+                    let m = mid.trim();
+                    if m.is_empty() {
+                        continue;
+                    }
+                    let full_id = format!("{provider}/{m}");
+                    let display = if name.trim().is_empty() { m } else { name.trim() };
+                    stmt.execute(params![
+                        full_id,
+                        provider,
+                        m,
+                        display,
+                        ctx.map(i64::from),
+                        now
+                    ])?;
+                    inserted += 1;
                 }
-                let full_id = format!("{provider}/{m}");
-                let display = if name.trim().is_empty() { m } else { name.trim() };
-                stmt.execute(params![
-                    full_id,
-                    provider,
-                    m,
-                    display,
-                    ctx.map(i64::from),
-                    now
-                ])?;
-                inserted += 1;
             }
-        }
-        tx.commit()?;
+            tx.commit()?;
+            inserted
+        };
+        self.invalidate_cache();
         Ok(inserted)
     }
 
@@ -1055,36 +1341,38 @@ impl Db {
         models: &[(String, String, String, Option<u32>)],
     ) -> Result<usize> {
         let now = Utc::now().timestamp();
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM synced_models WHERE provider = ?1", params![provider])?;
-        let mut inserted = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO synced_models
-                    (full_id, provider, model_id, name, context_length, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for (full_id, mid, name, ctx) in models {
-                if mid.trim().is_empty() {
-                    continue;
+        let inserted = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM synced_models WHERE provider = ?1", params![provider])?;
+            let mut inserted = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO synced_models
+                        (full_id, provider, model_id, name, context_length, synced_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (full_id, mid, name, ctx) in models {
+                    if mid.trim().is_empty() {
+                        continue;
+                    }
+                    stmt.execute(params![full_id, provider, mid.trim(), name, ctx.map(i64::from), now])?;
+                    inserted += 1;
                 }
-                stmt.execute(params![full_id, provider, mid.trim(), name, ctx.map(i64::from), now])?;
-                inserted += 1;
             }
-        }
-        tx.commit()?;
+            tx.commit()?;
+            inserted
+        };
+        self.invalidate_cache();
         Ok(inserted)
     }
 
     /// Whether a synced model with this full id exists (a custom server lists it).
     pub fn synced_model_exists(&self, full_id: &str) -> bool {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT 1 FROM synced_models WHERE full_id = ?1", params![full_id], |_| Ok(()))
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+        if self.ensure_cache().is_err() {
+            return false;
+        }
+        self.cache.read().unwrap().synced_model_ids.contains(full_id)
     }
 
     pub fn get_models_auto_sync(&self) -> bool {
@@ -1479,6 +1767,140 @@ mod tests {
         let s2 = db.create_admin_session(3600).unwrap();
         db.clear_all_admin_sessions().unwrap();
         assert!(!db.verify_admin_session(&s2));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_low_ram_truncate_and_log_cap() {
+        let dir = std::env::temp_dir().join(format!("route_rs_lowram_{}", Uuid::new_v4()));
+        let db = Db::open_with_options(&dir.join("state.db"), true, 3).unwrap();
+
+        let mode: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "truncate");
+
+        for ts in [100_i64, 200, 300, 400, 500] {
+            db.insert_log(&RequestLog {
+                id: Uuid::new_v4().to_string(),
+                ts,
+                endpoint: "/v1/chat/completions".into(),
+                client_format: "openai".into(),
+                requested_model: "claude/claude-sonnet-5-5".into(),
+                provider: "claude".into(),
+                resolved_model: "claude-sonnet-5-5".into(),
+                account_id: None,
+                account_label: None,
+                proxy_used: None,
+                status: 200,
+                stream: false,
+                latency_ms: 50,
+                ttft_ms: None,
+                input_tokens: 10,
+                output_tokens: 5,
+                error: None,
+                request_body: None,
+                response_body: None,
+            })
+            .unwrap();
+        }
+
+        let logs = db.list_logs(10, None, false).unwrap();
+        let timestamps: Vec<i64> = logs.iter().map(|l| l.ts).collect();
+        assert_eq!(timestamps, vec![500, 400, 300]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_tunnel_configs_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("route_rs_tunnels_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("state.db")).unwrap();
+        assert!(db.get_cf_config().is_none());
+        assert!(db.get_ts_config().is_none());
+
+        let cf = CloudflareStoredConfig {
+            mode: "named".into(),
+            token: Some("tok-123".into()),
+            transport: "h2".into(),
+        };
+        db.set_cf_config(&cf).unwrap();
+        assert_eq!(db.get_cf_config(), Some(cf));
+
+        let ts = TailscaleStoredConfig {
+            enabled: true,
+            hostname: "router-gw".into(),
+            port: 20128,
+            auth_key: Some("tskey-auth-abc".into()),
+            control_url: "https://hs.example.com".into(),
+        };
+        db.set_ts_config(&ts).unwrap();
+        assert_eq!(db.get_ts_config(), Some(ts));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_cache_invalidation_and_flush_write_batch() {
+        let dir = std::env::temp_dir().join(format!("route_rs_cache_batch_{}", Uuid::new_v4()));
+        let db = Db::open_with_options(&dir.join("state.db"), true, 2).unwrap();
+
+        let key = db.create_gateway_key("BenchKey", Some("rr-sk-cached-1")).unwrap();
+        assert_eq!(db.check_gateway_key_id("rr-sk-cached-1"), Some(key.id.clone()));
+        assert!(db.check_gateway_key_id("wrong").is_none());
+
+        assert!(db.set_gateway_key_enabled(&key.id, false).unwrap());
+        assert!(db.check_gateway_key_id("rr-sk-cached-1").is_none());
+        assert!(db.set_gateway_key_enabled(&key.id, true).unwrap());
+        assert_eq!(db.check_gateway_key_id("rr-sk-cached-1"), Some(key.id.clone()));
+
+        db.upsert_route("fast", &["claude/claude-sonnet-4-6".into()]).unwrap();
+        assert_eq!(db.get_route("fast").unwrap().unwrap().targets.len(), 1);
+        db.delete_route("fast").unwrap();
+        assert!(db.get_route("fast").unwrap().is_none());
+
+        db.set_model_enabled("claude/claude-sonnet-4-6", false).unwrap();
+        assert!(!db.is_model_enabled("claude/claude-sonnet-4-6"));
+        db.set_model_enabled("claude/claude-sonnet-4-6", true).unwrap();
+        assert!(db.is_model_enabled("claude/claude-sonnet-4-6"));
+
+        let logs: Vec<RequestLog> = [100_i64, 200, 300]
+            .into_iter()
+            .map(|ts| RequestLog {
+                id: Uuid::new_v4().to_string(),
+                ts,
+                endpoint: "/v1/chat/completions".into(),
+                client_format: "openai".into(),
+                requested_model: "m".into(),
+                provider: "openai-compatible".into(),
+                resolved_model: "m".into(),
+                account_id: None,
+                account_label: None,
+                proxy_used: None,
+                status: 200,
+                stream: true,
+                latency_ms: 10,
+                ttft_ms: Some(5),
+                input_tokens: 1,
+                output_tokens: 2,
+                error: None,
+                request_body: None,
+                response_body: None,
+            })
+            .collect();
+        db.flush_write_batch(&logs, &[(key.id.clone(), 1_700_000_000, 7)]).unwrap();
+
+        let keys = db.list_gateway_keys().unwrap();
+        assert_eq!(keys[0].request_count, 7);
+        assert_eq!(keys[0].last_used_at, Some(1_700_000_000));
+
+        let listed = db.list_logs(10, None, false).unwrap();
+        let ts_vals: Vec<i64> = listed.iter().map(|l| l.ts).collect();
+        assert_eq!(ts_vals, vec![300, 200]);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1,6 +1,6 @@
 name: CI & Cross-Platform Release
 
-# Runs only for a release: pushing a version tag (v1.2.3) tests, builds every platform and publishes the release.
+# Runs only for a release: pushing a version tag (v1.2.3) tests, builds every platform (LAN and Full) and publishes the release.
 # Ordinary commits and pull requests start nothing. "Run workflow" on the Actions page builds by hand (no release).
 on:
   push:
@@ -21,12 +21,13 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      - run: cargo test --locked --features full
       - name: Check Cloudflare Worker (WASM)
         working-directory: worker
         run: cargo check --locked --target wasm32-unknown-unknown
 
   build:
-    name: Build (${{ matrix.artifact }})
+    name: Build (${{ matrix.plat }})
     needs: test
     runs-on: ${{ matrix.os }}
     strategy:
@@ -35,32 +36,38 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: route-rs-windows-x86_64.exe
+            plat: windows-x86_64
+            ext: .exe
             bin: route-rs.exe
             tool: cargo
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            artifact: route-rs-linux-x86_64-musl
+            plat: linux-x86_64
+            ext: ""
             bin: route-rs
             tool: cross
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            artifact: route-rs-linux-aarch64-musl
+            plat: linux-aarch64
+            ext: ""
             bin: route-rs
-            tool: cross
+            tool: musl-gcc
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: route-rs-macos-aarch64
+            plat: macos-arm64
+            ext: ""
             bin: route-rs
             tool: cargo
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            artifact: route-rs-macos-x86_64
+            plat: macos-x86_64
+            ext: ""
             bin: route-rs
             tool: cargo
           - os: ubuntu-latest
             target: aarch64-linux-android
-            artifact: route-rs-android-arm64
+            plat: android-arm64
+            ext: ""
             bin: route-rs
             tool: android-ndk
 
@@ -73,39 +80,74 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build (cargo)
-        if: matrix.tool == 'cargo'
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Install musl-tools
+        if: matrix.tool == 'musl-gcc'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build (cross / static musl)
+      - name: Build variants (cargo)
+        if: matrix.tool == 'cargo' || matrix.tool == 'musl-gcc'
+        shell: bash
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          mkdir -p dist
+          cargo build --release --locked --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/route-rs-${{ matrix.plat }}-lan${{ matrix.ext }}"
+          cargo build --release --locked --target ${{ matrix.target }} --features full
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/route-rs-${{ matrix.plat }}-full${{ matrix.ext }}"
+
+      - name: Build variants (cross / static musl)
         if: matrix.tool == 'cross'
         run: |
           cargo install cross --git https://github.com/cross-rs/cross
+          mkdir -p dist
           cross build --release --locked --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/route-rs-${{ matrix.plat }}-lan${{ matrix.ext }}"
+          cross build --release --locked --target ${{ matrix.target }} --features full
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/route-rs-${{ matrix.plat }}-full${{ matrix.ext }}"
 
-      - name: Build (Android arm64 via NDK)
+      - name: Build variants (Android arm64 via NDK)
         if: matrix.tool == 'android-ndk'
         run: |
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
           export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
-          cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Stage binary
-        shell: bash
-        run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          cargo build --release --locked --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/route-rs-${{ matrix.plat }}-lan"
+          cargo build --release --locked --target ${{ matrix.target }} --features full
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/route-rs-${{ matrix.plat }}-full"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: ${{ matrix.plat }}
+          path: dist/route-rs-*
+
+  build-openwrt-mipsel:
+    name: Build (openwrt-mipsel_24kc)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: openwrt-mipsel_24kc
+      - name: Build OpenWrt mipsel_24kc variants
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          bash scripts/build-openwrt-mipsel.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-mipsel_24kc
+          path: dist/route-rs-*
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-openwrt-mipsel]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -116,7 +158,8 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          sha256sum route-rs-* > SHA256SUMS
+          cp SHA256SUMS SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

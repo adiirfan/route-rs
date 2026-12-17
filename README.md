@@ -114,6 +114,45 @@ npx wrangler deploy
 
 > **Tip:** If you skip step 4, opening your deployed `https://route-rs.<subdomain>.workers.dev/` URL shows a **First-Time Setup** screen to create your Web UI admin password in D1. For OAuth login on Workers: Antigravity redirects directly to your Worker HTTPS callback; Claude & Codex use the manual paste-URL/code flow built into the UI.
 
+## One-Click Interactive Install
+
+Works on **Linux**, **macOS**, **Android (Termux)**, and **OpenWrt routers** (`mipsel_24kc`, `aarch64`, `x86_64`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adiirfan/route-rs/main/install.sh | sh
+```
+
+The installer walks you through:
+1. Choosing access mode: **LAN only** (`-lan`), **Private anywhere via Tailscale** (`-full`), **Public HTTPS via Cloudflare Tunnel** (`-full`), or **Full build (configure later in Web UI)** (`-full`).
+2. Setting the port, LAN exposure, Gateway `/v1` API key, and Web UI admin password.
+3. Installing and enabling the native background service (`systemd`, `launchd`, Termux boot, or OpenWrt `procd`).
+
+To uninstall (keeps your SQLite database):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adiirfan/route-rs/main/install.sh | sh -s -- --uninstall
+```
+
+## Embedded Cloudflare Tunnel & Tailscale Mesh (Web UI + CLI)
+
+With the **`-full`** build (`--features full`, combining `cloudflare-tunnel` and `tailscale-mesh`), both remote transports can be configured, started, stopped, and monitored **live from the Web UI → Remote Access tab** (persisted in SQLite `route.db`, zero CLI restarts needed):
+
+- **Cloudflare Tunnel** (`libcfd`): supports instant Quick Tunnels (`*.trycloudflare.com`) and Named Zero Trust tunnels (token/credentials), with `auto|quic|h2` transport. Can also be pre-configured via `--cf-quick` / `--cf-token` / `ROUTE_CF_*`.
+- **Tailscale Mesh** (`arkitekt-mesh`): joins your tailnet directly in userspace without `tailscaled`, showing the clickable Tailscale login link and tailnet IP URLs (`http://100.x.y.z:20128`) directly in the Web UI. Can also be pre-configured via `--ts-enabled` / `--ts-hostname` / `--ts-auth-key` / `--ts-control-url` / `ROUTE_TS_*`.
+- Set `--host none` (`ROUTE_HOST=none`) to disable LAN listening and serve solely over Cloudflare Tunnel or Tailscale.
+
+## OpenWrt Router (`ramips/mt7621` / `mipsel_24kc`)
+
+Cross-compile both lean router variants (`-lan` and `-full`) from Linux x86_64:
+
+```bash
+bash scripts/build-openwrt-mipsel.sh
+```
+
+Router-friendly flags (configured automatically in [`openwrt/route-rs.config`](openwrt/route-rs.config)):
+- `--low-ram` (`ROUTE_LOW_RAM=1`): compact multi-thread pool, SQLite `TRUNCATE` journal, 1 MB cache, and batched log writer.
+- `--no-log-payloads` (`ROUTE_LOG_PAYLOADS=0`), `--no-jsonl` (`ROUTE_LOG_JSONL=0`), `--max-log-rows 500` (`ROUTE_MAX_LOG_ROWS=500`): minimizes NAND flash writes.
+
 ## Cross-Platform Builds
 
 Because `route-rs` uses pure-Rust `rustls` and `rusqlite` (`bundled`), it compiles cleanly everywhere:
